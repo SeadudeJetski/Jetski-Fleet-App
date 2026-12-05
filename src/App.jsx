@@ -1,17 +1,12 @@
 import React, { useState, useEffect, useMemo } from 'react';
 import {
-  AlertTriangle,
   CheckCircle2,
   ClipboardCheck,
   Download,
   History,
-  Plus,
   Search,
-  Settings,
-  ShieldAlert,
   Wrench,
   X,
-  Clock,
   Cloud,
   CloudOff,
   Check,
@@ -20,7 +15,6 @@ import {
 } from 'lucide-react';
 import { supabase, isSupabaseConfigured } from './supabaseClient';
 
-// Generate initial 34-ski fleet if local/cloud DB is empty
 const generateInitialFleet = () => {
   const models = ['Sea-Doo GTI 130', 'Sea-Doo GTI SE 130', 'Sea-Doo GTX Pro 130'];
   const prefixes = ['WHI', 'AIR', 'COR', 'DAY'];
@@ -39,20 +33,15 @@ const generateInitialFleet = () => {
     let status = 'operational';
 
     if (i <= 2) {
-      // Overdue (Black)
       current = 304 + i * 2;
     } else if (i <= 5) {
-      // Red (<10 hrs due)
       current = 292 + (i - 2) * 2;
     } else if (i <= 10) {
-      // Amber (11-20 hrs due)
       current = 281 + (i - 5) * 1.5;
     } else if (i === 11) {
-      // Active breakdown example
       current = 260;
       status = 'breakdown';
     } else {
-      // Healthy (Green)
       current = 215 + ((i * 7) % 60);
     }
 
@@ -79,7 +68,7 @@ const getServiceMetrics = (ski) => {
   const rem200 = Number((next200Due - Number(ski.current_hours)).toFixed(1));
   const lowestRem = Math.min(rem100, rem200);
 
-  let tier = 'green'; // > 20 hrs
+  let tier = 'green';
   let label = 'GOOD';
   let priority = 4;
 
@@ -104,13 +93,13 @@ export default function App() {
   const [fleet, setFleet] = useState([]);
   const [logs, setLogs] = useState([]);
   const [loading, setLoading] = useState(true);
-  const [activeTab, setActiveTab] = useState('fleet'); // 'fleet' | 'precheck' | 'logs'
-  const [filterTier, setFilterTier] = useState('all'); // 'all' | 'black' | 'red' | 'amber' | 'breakdown'
+  const [cloudConnected, setCloudConnected] = useState(false);
+  const [activeTab, setActiveTab] = useState('fleet');
+  const [filterTier, setFilterTier] = useState('all');
   const [searchQuery, setSearchQuery] = useState('');
   const [selectedSki, setSelectedSki] = useState(null);
   const [toast, setToast] = useState(null);
 
-  // Morning Pre-Check local draft inputs
   const [precheckDrafts, setPrecheckDrafts] = useState({});
   const [precheckNotes, setPrecheckNotes] = useState({});
 
@@ -119,62 +108,83 @@ export default function App() {
     setTimeout(() => setToast(null), 3000);
   };
 
-  // Load initial data from Supabase or LocalStorage fallback
   useEffect(() => {
+    let active = true;
+
     const loadData = async () => {
       setLoading(true);
+      const savedFleet = localStorage.getItem('jetski_fleet_v1');
+      const savedLogs = localStorage.getItem('jetski_logs_v1');
+      const fallbackFleet = savedFleet ? JSON.parse(savedFleet) : generateInitialFleet();
+      const fallbackLogs = savedLogs ? JSON.parse(savedLogs) : [];
+
       if (isSupabaseConfigured && supabase) {
-        const { data: skiData, error: skiErr } = await supabase
-          .from('jetskis')
-          .select('*')
-          .order('unit_number', { ascending: true });
+        try {
+          const { data: skiData, error: skiErr } = await supabase
+            .from('jetskis')
+            .select('*')
+            .order('unit_number', { ascending: true });
 
-        if (!skiErr && skiData && skiData.length > 0) {
-          setFleet(skiData);
-        } else {
-          const initial = generateInitialFleet();
-          setFleet(initial);
-          await supabase.from('jetskis').upsert(initial);
-        }
+          if (!active) return;
 
-        const { data: logData } = await supabase
-          .from('maintenance_logs')
-          .select('*')
-          .order('created_at', { ascending: false })
-          .limit(200);
-        if (logData) setLogs(logData);
-      } else {
-        const savedFleet = localStorage.getItem('jetski_fleet_v1');
-        const savedLogs = localStorage.getItem('jetski_logs_v1');
-        if (savedFleet) {
-          setFleet(JSON.parse(savedFleet));
-        } else {
-          const initial = generateInitialFleet();
-          setFleet(initial);
-          localStorage.setItem('jetski_fleet_v1', JSON.stringify(initial));
-        }
-        if (savedLogs) {
-          setLogs(JSON.parse(savedLogs));
+          if (!skiErr) {
+            setCloudConnected(true);
+            if (skiData && skiData.length > 0) {
+              setFleet(skiData);
+              localStorage.setItem('jetski_fleet_v1', JSON.stringify(skiData));
+            } else {
+              setFleet(fallbackFleet);
+              localStorage.setItem('jetski_fleet_v1', JSON.stringify(fallbackFleet));
+              await supabase.from('jetskis').upsert(fallbackFleet);
+            }
+
+            const { data: logData } = await supabase
+              .from('maintenance_logs')
+              .select('*')
+              .order('created_at', { ascending: false })
+              .limit(200);
+            if (active && logData) {
+              setLogs(logData);
+              localStorage.setItem('jetski_logs_v1', JSON.stringify(logData));
+            }
+            setLoading(false);
+            return;
+          } else {
+            console.warn('Supabase query error:', skiErr.message);
+          }
+        } catch (err) {
+          console.warn('Supabase connection failed, using local storage:', err);
         }
       }
+
+      if (!active) return;
+      setCloudConnected(false);
+      setFleet(fallbackFleet);
+      if (!savedFleet) {
+        localStorage.setItem('jetski_fleet_v1', JSON.stringify(fallbackFleet));
+      }
+      setLogs(fallbackLogs);
       setLoading(false);
     };
 
     loadData();
+    return () => {
+      active = false;
+    };
   }, []);
 
-  // Persist helper
   const saveFleetState = async (updatedFleet, changedSki = null) => {
     setFleet(updatedFleet);
     localStorage.setItem('jetski_fleet_v1', JSON.stringify(updatedFleet));
-    if (isSupabaseConfigured && supabase && changedSki) {
-      await supabase.from('jetskis').upsert(changedSki);
+    if (cloudConnected && supabase && changedSki) {
+      const { error } = await supabase.from('jetskis').upsert(changedSki);
+      if (error) console.warn('Supabase save error:', error.message);
     }
   };
 
   const addLogEntry = async (entry) => {
     const newLog = {
-      id: crypto.randomUUID ? crypto.randomUUID() : String(Date.now()),
+      id: typeof crypto !== 'undefined' && crypto.randomUUID ? crypto.randomUUID() : String(Date.now()),
       created_at: new Date().toISOString(),
       ...entry
     };
@@ -182,12 +192,12 @@ export default function App() {
     setLogs(updatedLogs);
     localStorage.setItem('jetski_logs_v1', JSON.stringify(updatedLogs));
 
-    if (isSupabaseConfigured && supabase) {
-      await supabase.from('maintenance_logs').insert(newLog);
+    if (cloudConnected && supabase) {
+      const { error } = await supabase.from('maintenance_logs').insert(newLog);
+      if (error) console.warn('Supabase log insert error:', error.message);
     }
   };
 
-  // Sorted and filtered fleet
   const processedFleet = useMemo(() => {
     return fleet
       .map((ski) => ({ ...ski, metrics: getServiceMetrics(ski) }))
@@ -212,7 +222,6 @@ export default function App() {
       });
   }, [fleet, filterTier, searchQuery]);
 
-  // Summary counts
   const counts = useMemo(() => {
     let black = 0,
       red = 0,
@@ -230,7 +239,6 @@ export default function App() {
     return { black, red, amber, green, breakdown };
   }, [fleet]);
 
-  // Morning Pre-check single row pass
   const handlePrecheckPass = async (ski) => {
     const rawVal = precheckDrafts[ski.id];
     const newHours = rawVal !== undefined && rawVal !== '' ? Number(rawVal) : Number(ski.current_hours);
@@ -264,7 +272,6 @@ export default function App() {
     showToast(`${ski.id} (${ski.rego}) checked @ ${newHours}h`);
   };
 
-  // Morning Pre-check Fail / Tag Out
   const handlePrecheckFail = async (ski) => {
     const rawVal = precheckDrafts[ski.id];
     const newHours = rawVal !== undefined && rawVal !== '' ? Number(rawVal) : Number(ski.current_hours);
@@ -291,7 +298,6 @@ export default function App() {
     showToast(`${ski.id} TAGGED OUT (Breakdown logged)`);
   };
 
-  // Export CSV
   const exportCSV = () => {
     const headers = [
       'Unit',
@@ -334,7 +340,7 @@ export default function App() {
 
   if (loading) {
     return (
-      <div className="min-h-screen bg-slate-950 flex items-center justify-center text-slate-300">
+      <div className="min-h-screen bg-slate-950 flex items-center justify-center text-slate-300 text-sm">
         Loading 34-Ski Fleet...
       </div>
     );
@@ -342,7 +348,6 @@ export default function App() {
 
   return (
     <div className="min-h-screen bg-slate-950 text-slate-100 pb-24">
-      {/* Top Header */}
       <header className="sticky top-0 z-30 bg-slate-900/95 backdrop-blur border-b border-slate-800 px-4 py-3">
         <div className="max-w-5xl mx-auto flex items-center justify-between">
           <div>
@@ -351,13 +356,13 @@ export default function App() {
               JetSki Fleet Manager
             </h1>
             <p className="text-xs text-slate-400 flex items-center gap-1.5 mt-0.5">
-              {isSupabaseConfigured ? (
+              {cloudConnected ? (
                 <>
                   <Cloud className="w-3.5 h-3.5 text-emerald-400" /> Cloud Sync Active (34 Skis)
                 </>
               ) : (
                 <>
-                  <CloudOff className="w-3.5 h-3.5 text-amber-400" /> Local Device Mode (Connect Supabase for multi-device)
+                  <CloudOff className="w-3.5 h-3.5 text-amber-400" /> Saved on Device (Ready for Cloud)
                 </>
               )}
             </p>
@@ -372,7 +377,6 @@ export default function App() {
         </div>
       </header>
 
-      {/* Toast Notification */}
       {toast && (
         <div className="fixed top-16 left-1/2 -translate-x-1/2 z-50 bg-slate-800 border border-amber-500/50 text-white px-4 py-2.5 rounded-full shadow-2xl text-sm font-medium flex items-center gap-2">
           <CheckCircle2 className="w-4 h-4 text-amber-400 shrink-0" />
@@ -381,10 +385,8 @@ export default function App() {
       )}
 
       <main className="max-w-5xl mx-auto px-4 pt-4">
-        {/* TAB 1: FLEET OVERVIEW */}
         {activeTab === 'fleet' && (
           <>
-            {/* Status Filter Pills */}
             <div className="grid grid-cols-5 gap-2 mb-4">
               <button
                 onClick={() => setFilterTier('all')}
@@ -447,7 +449,6 @@ export default function App() {
               </button>
             </div>
 
-            {/* Search Bar */}
             <div className="relative mb-4">
               <Search className="w-4 h-4 text-slate-400 absolute left-3.5 top-1/2 -translate-y-1/2" />
               <input
@@ -459,12 +460,10 @@ export default function App() {
               />
             </div>
 
-            {/* Fleet Cards Grid */}
             <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-3">
               {processedFleet.map((ski) => {
                 const { tier, rem100, rem200, label } = ski.metrics;
 
-                // Card color styling based on Amber / Red / Black rules
                 let cardClasses = 'bg-slate-900 border-slate-800 text-slate-100';
                 let badgeClasses = 'bg-emerald-500/20 text-emerald-300 border-emerald-500/30';
 
@@ -533,7 +532,6 @@ export default function App() {
           </>
         )}
 
-        {/* TAB 2: RAPID MORNING PRE-CHECK */}
         {activeTab === 'precheck' && (
           <div>
             <div className="bg-slate-900 border border-slate-800 rounded-2xl p-4 mb-4">
@@ -622,7 +620,6 @@ export default function App() {
           </div>
         )}
 
-        {/* TAB 3: SERVICE, BREAKDOWN & PARTS HISTORY */}
         {activeTab === 'logs' && (
           <div>
             <h2 className="text-base font-bold text-white mb-3 flex items-center gap-2">
@@ -676,7 +673,6 @@ export default function App() {
         )}
       </main>
 
-      {/* Ski Detail & Action Modal */}
       {selectedSki && (
         <SkiDetailModal
           ski={selectedSki}
@@ -692,7 +688,6 @@ export default function App() {
         />
       )}
 
-      {/* iOS-Friendly Bottom Navigation Bar */}
       <nav className="fixed bottom-0 inset-x-0 z-30 bg-slate-900/95 backdrop-blur border-t border-slate-800 pb-[env(safe-area-inset-bottom)]">
         <div className="max-w-md mx-auto grid grid-cols-3 h-16">
           <button
@@ -736,7 +731,7 @@ function SkiDetailModal({ ski, logs, onClose, onUpdateSki }) {
   const [regoInput, setRegoInput] = useState(ski.rego);
   const [editingDetails, setEditingDetails] = useState(false);
 
-  const [actionType, setActionType] = useState('hours'); // 'hours' | '100hr' | '200hr' | 'breakdown'
+  const [actionType, setActionType] = useState('hours');
   const [notes, setNotes] = useState('');
   const [partsUsed, setPartsUsed] = useState('');
 
@@ -819,7 +814,6 @@ function SkiDetailModal({ ski, logs, onClose, onUpdateSki }) {
           </div>
         </div>
 
-        {/* Service Status Summary */}
         <div className="grid grid-cols-2 gap-2.5 mb-4">
           <div className="bg-slate-950 border border-slate-800 rounded-xl p-3">
             <div className="text-[11px] text-slate-400">100hr Service Due @ {metrics.next100Due}h</div>
@@ -884,7 +878,6 @@ function SkiDetailModal({ ski, logs, onClose, onUpdateSki }) {
             </div>
           )}
 
-          {/* Action Selector */}
           <div>
             <label className="block text-xs font-medium text-slate-300 mb-1.5">Select Action</label>
             <div className="grid grid-cols-2 gap-2">
@@ -984,7 +977,6 @@ function SkiDetailModal({ ski, logs, onClose, onUpdateSki }) {
           </button>
         </form>
 
-        {/* Individual Ski History */}
         {logs.length > 0 && (
           <div className="mt-5 pt-4 border-t border-slate-800">
             <h4 className="text-xs font-bold uppercase tracking-wider text-slate-400 mb-2">
