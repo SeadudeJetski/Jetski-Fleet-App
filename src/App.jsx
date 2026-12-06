@@ -11,9 +11,40 @@ import {
   CloudOff,
   Check,
   AlertOctagon,
-  Package
+  Package,
+  Lock,
+  LogOut,
+  ShieldCheck,
+  User,
+  Users,
+  RotateCcw,
+  Plus,
+  Trash2,
+  FileText,
+  FileSpreadsheet
 } from 'lucide-react';
 import { supabase, isSupabaseConfigured } from './supabaseClient';
+
+// Change BRAND_MARK to 'SEADUDE®' once IP Australia registration is finalised in January
+const BRAND_MARK = 'SEADUDE™';
+const COPYRIGHT_NOTICE = `© ${new Date().getFullYear()} Seadude JetSki Service PTY LTD • ${BRAND_MARK} is a trade mark of Seadude JetSki Service PTY LTD. All rights reserved.`;
+
+const SESSION_KEY = 'jetski_fleet_session_v1';
+const SEVEN_DAYS_MS = 7 * 24 * 60 * 60 * 1000;
+
+const DEFAULT_USERS = [
+  { id: 'u-admin', username: 'admin', display_name: 'Admin', passcode: '1234', role: 'admin' },
+  { id: 'u-staff', username: 'staff', display_name: 'Ramp Crew', passcode: '0000', role: 'user' }
+];
+
+const QUICK_PARTS = [
+  'XPS Oil Kit',
+  'Oil Filter',
+  'Spark Plugs x3',
+  'Wear Ring',
+  'Carbon Seal',
+  'Jet Pump Grease'
+];
 
 const generateInitialFleet = () => {
   const models = ['Sea-Doo GTI 130', 'Sea-Doo GTI SE 130', 'Sea-Doo GTX Pro 130'];
@@ -27,34 +58,16 @@ const generateInitialFleet = () => {
     const hin = `AU-YDV${1000 + i}F424`;
     const model = models[i % models.length];
 
-    let last100 = 200;
-    let last200 = 200;
-    let current = 245;
-    let status = 'operational';
-
-    if (i <= 2) {
-      current = 304 + i * 2;
-    } else if (i <= 5) {
-      current = 292 + (i - 2) * 2;
-    } else if (i <= 10) {
-      current = 281 + (i - 5) * 1.5;
-    } else if (i === 11) {
-      current = 260;
-      status = 'breakdown';
-    } else {
-      current = 215 + ((i * 7) % 60);
-    }
-
     fleet.push({
       id: `SKI-${unitStr}`,
       unit_number: i,
       hin,
       rego,
       model,
-      current_hours: Number(current.toFixed(1)),
-      last_100hr_service: last100,
-      last_200hr_service: last200,
-      status,
+      current_hours: 0,
+      last_100hr_service: 0,
+      last_200hr_service: 0,
+      status: 'operational',
       last_precheck_at: null
     });
   }
@@ -62,10 +75,18 @@ const generateInitialFleet = () => {
 };
 
 const getServiceMetrics = (ski) => {
-  const next100Due = Number(ski.last_100hr_service) + 100;
-  const next200Due = Number(ski.last_200hr_service) + 200;
-  const rem100 = Number((next100Due - Number(ski.current_hours)).toFixed(1));
-  const rem200 = Number((next200Due - Number(ski.current_hours)).toFixed(1));
+  const hrs = Number(ski.current_hours) || 0;
+  const last100 = Number(ski.last_100hr_service) || 0;
+  const last200 = Number(ski.last_200hr_service) || 0;
+
+  const last100Block = Math.round(last100 / 100) * 100;
+  const next100Due = last100Block + 100;
+
+  const last200Block = Math.round(last200 / 200) * 200;
+  const next200Due = last200Block + 200;
+
+  const rem100 = Number((next100Due - hrs).toFixed(1));
+  const rem200 = Number((next200Due - hrs).toFixed(1));
   const lowestRem = Math.min(rem100, rem200);
 
   let tier = 'green';
@@ -89,11 +110,38 @@ const getServiceMetrics = (ski) => {
   return { next100Due, next200Due, rem100, rem200, lowestRem, tier, label, priority };
 };
 
+const formatDeltaSummary = (prevHours, nextHours) => {
+  const prevNum = Number(prevHours) || 0;
+  const nextNum = Number(nextHours) || 0;
+  const diff = Number((nextNum - prevNum).toFixed(1));
+  if (diff > 0) return `${prevNum}h → ${nextNum}h (+${diff}h)`;
+  if (diff < 0) return `${prevNum}h → ${nextNum}h (${diff}h)`;
+  return `${nextNum}h (no hour change)`;
+};
+
+const escapeCSV = (val) => {
+  if (val === null || val === undefined) return '""';
+  const str = String(val).replace(/"/g, '""');
+  return `"${str}"`;
+};
+
+const escapeHTML = (val) => {
+  if (val === null || val === undefined) return '';
+  return String(val)
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;');
+};
+
 export default function App() {
   const [fleet, setFleet] = useState([]);
   const [logs, setLogs] = useState([]);
+  const [users, setUsers] = useState(DEFAULT_USERS);
+  const [currentUser, setCurrentUser] = useState(null);
   const [loading, setLoading] = useState(true);
   const [cloudConnected, setCloudConnected] = useState(false);
+
   const [activeTab, setActiveTab] = useState('fleet');
   const [filterTier, setFilterTier] = useState('all');
   const [searchQuery, setSearchQuery] = useState('');
@@ -102,11 +150,36 @@ export default function App() {
 
   const [precheckDrafts, setPrecheckDrafts] = useState({});
   const [precheckNotes, setPrecheckNotes] = useState({});
+  const [onlyUncheckedMorning, setOnlyUncheckedMorning] = useState(false);
+
+  const [logFilter, setLogFilter] = useState('all');
 
   const showToast = (msg) => {
     setToast(msg);
-    setTimeout(() => setToast(null), 3000);
+    setTimeout(() => setToast(null), 3200);
   };
+
+  useEffect(() => {
+    const checkSession = () => {
+      try {
+        const raw = localStorage.getItem(SESSION_KEY);
+        if (!raw) return;
+        const parsed = JSON.parse(raw);
+        if (parsed && parsed.user && parsed.expiresAt && Date.now() < parsed.expiresAt) {
+          setCurrentUser(parsed.user);
+        } else {
+          localStorage.removeItem(SESSION_KEY);
+          setCurrentUser(null);
+        }
+      } catch {
+        localStorage.removeItem(SESSION_KEY);
+      }
+    };
+
+    checkSession();
+    const interval = setInterval(checkSession, 60 * 1000);
+    return () => clearInterval(interval);
+  }, []);
 
   useEffect(() => {
     let active = true;
@@ -115,8 +188,11 @@ export default function App() {
       setLoading(true);
       const savedFleet = localStorage.getItem('jetski_fleet_v1');
       const savedLogs = localStorage.getItem('jetski_logs_v1');
+      const savedUsers = localStorage.getItem('jetski_users_v1');
+
       const fallbackFleet = savedFleet ? JSON.parse(savedFleet) : generateInitialFleet();
       const fallbackLogs = savedLogs ? JSON.parse(savedLogs) : [];
+      const fallbackUsers = savedUsers ? JSON.parse(savedUsers) : DEFAULT_USERS;
 
       if (isSupabaseConfigured && supabase) {
         try {
@@ -142,28 +218,39 @@ export default function App() {
               .from('maintenance_logs')
               .select('*')
               .order('created_at', { ascending: false })
-              .limit(200);
+              .limit(500);
             if (active && logData) {
               setLogs(logData);
               localStorage.setItem('jetski_logs_v1', JSON.stringify(logData));
             }
+
+            const { data: userData, error: userErr } = await supabase
+              .from('fleet_users')
+              .select('*')
+              .order('created_at', { ascending: true });
+
+            if (active && !userErr && userData && userData.length > 0) {
+              setUsers(userData);
+              localStorage.setItem('jetski_users_v1', JSON.stringify(userData));
+            } else {
+              setUsers(fallbackUsers);
+            }
+
             setLoading(false);
             return;
-          } else {
-            console.warn('Supabase query error:', skiErr.message);
           }
         } catch (err) {
-          console.warn('Supabase connection failed, using local storage:', err);
+          console.warn('Supabase load fallback:', err);
         }
       }
 
       if (!active) return;
       setCloudConnected(false);
       setFleet(fallbackFleet);
-      if (!savedFleet) {
-        localStorage.setItem('jetski_fleet_v1', JSON.stringify(fallbackFleet));
-      }
+      if (!savedFleet) localStorage.setItem('jetski_fleet_v1', JSON.stringify(fallbackFleet));
       setLogs(fallbackLogs);
+      setUsers(fallbackUsers);
+      if (!savedUsers) localStorage.setItem('jetski_users_v1', JSON.stringify(fallbackUsers));
       setLoading(false);
     };
 
@@ -172,6 +259,23 @@ export default function App() {
       active = false;
     };
   }, []);
+
+  const handleLogin = (userObj) => {
+    const session = {
+      user: userObj,
+      loggedInAt: Date.now(),
+      expiresAt: Date.now() + SEVEN_DAYS_MS
+    };
+    localStorage.setItem(SESSION_KEY, JSON.stringify(session));
+    setCurrentUser(userObj);
+    setActiveTab('fleet');
+  };
+
+  const handleLogout = () => {
+    localStorage.removeItem(SESSION_KEY);
+    setCurrentUser(null);
+    setSelectedSki(null);
+  };
 
   const saveFleetState = async (updatedFleet, changedSki = null) => {
     setFleet(updatedFleet);
@@ -182,10 +286,39 @@ export default function App() {
     }
   };
 
+  const handleResetAllHours = async () => {
+    const resetFleet = fleet.map((s) => ({
+      ...s,
+      current_hours: 0,
+      last_100hr_service: 0,
+      last_200hr_service: 0,
+      status: 'operational',
+      last_precheck_at: null
+    }));
+    setFleet(resetFleet);
+    localStorage.setItem('jetski_fleet_v1', JSON.stringify(resetFleet));
+    if (cloudConnected && supabase) {
+      const { error } = await supabase.from('jetskis').upsert(resetFleet);
+      if (error) console.warn('Supabase reset error:', error.message);
+    }
+    await addLogEntry({
+      jetski_id: 'ALL-FLEET',
+      hin: 'ALL',
+      rego: 'FLEET',
+      log_type: 'Fleet Reset',
+      engine_hours: 0,
+      hours_delta: 'Reset all to 0h',
+      notes: 'Admin reset all 34 skis back to 0 hours',
+      parts_used: ''
+    });
+    showToast('All 34 skis reset to 0h');
+  };
+
   const addLogEntry = async (entry) => {
     const newLog = {
       id: typeof crypto !== 'undefined' && crypto.randomUUID ? crypto.randomUUID() : String(Date.now()),
       created_at: new Date().toISOString(),
+      logged_by: currentUser ? currentUser.display_name : 'Unknown',
       ...entry
     };
     const updatedLogs = [newLog, ...logs];
@@ -197,6 +330,8 @@ export default function App() {
       if (error) console.warn('Supabase log insert error:', error.message);
     }
   };
+
+  const isAdmin = currentUser?.role === 'admin';
 
   const processedFleet = useMemo(() => {
     return fleet
@@ -227,7 +362,9 @@ export default function App() {
       red = 0,
       amber = 0,
       green = 0,
-      breakdown = 0;
+      breakdown = 0,
+      checkedToday = 0;
+    const todayStr = new Date().toDateString();
     fleet.forEach((ski) => {
       const m = getServiceMetrics(ski);
       if (m.tier === 'black') black++;
@@ -235,21 +372,42 @@ export default function App() {
       else if (m.tier === 'amber') amber++;
       else green++;
       if (ski.status === 'breakdown') breakdown++;
+      if (ski.last_precheck_at && new Date(ski.last_precheck_at).toDateString() === todayStr) {
+        checkedToday++;
+      }
     });
-    return { black, red, amber, green, breakdown };
+    return { black, red, amber, green, breakdown, checkedToday };
   }, [fleet]);
 
   const handlePrecheckPass = async (ski) => {
+    const prevHours = Number(ski.current_hours) || 0;
     const rawVal = precheckDrafts[ski.id];
-    const newHours = rawVal !== undefined && rawVal !== '' ? Number(rawVal) : Number(ski.current_hours);
-    if (isNaN(newHours) || newHours < ski.current_hours) {
-      showToast(`Hours cannot be less than ${ski.current_hours}h`);
+    const newHours = rawVal !== undefined && rawVal !== '' ? Number(rawVal) : prevHours;
+
+    if (isNaN(newHours) || newHours < 0) {
+      showToast('Enter valid engine hours');
       return;
     }
+
+    if (!isAdmin && newHours < prevHours) {
+      showToast(`Hours can only go up (current: ${prevHours}h)`);
+      return;
+    }
+
+    let nextLast100 = Number(ski.last_100hr_service) || 0;
+    let nextLast200 = Number(ski.last_200hr_service) || 0;
+    if (prevHours === 0 && newHours > 0) {
+      nextLast100 = Math.floor(newHours / 100) * 100;
+      nextLast200 = Math.floor(newHours / 200) * 200;
+    }
+
+    const deltaText = formatDeltaSummary(prevHours, newHours);
 
     const updatedSki = {
       ...ski,
       current_hours: newHours,
+      last_100hr_service: nextLast100,
+      last_200hr_service: nextLast200,
       last_precheck_at: new Date().toISOString()
     };
     const updatedFleet = fleet.map((s) => (s.id === ski.id ? updatedSki : s));
@@ -260,7 +418,8 @@ export default function App() {
       rego: ski.rego,
       log_type: 'Morning Pre-Check',
       engine_hours: newHours,
-      notes: precheckNotes[ski.id] || 'Morning ramp check passed - Ready for water',
+      hours_delta: deltaText,
+      notes: precheckNotes[ski.id] || `Checked (${deltaText}) — Ready for water`,
       parts_used: ''
     });
 
@@ -269,17 +428,31 @@ export default function App() {
       delete copy[ski.id];
       return copy;
     });
-    showToast(`${ski.id} (${ski.rego}) checked @ ${newHours}h`);
+    setPrecheckNotes((prev) => {
+      const copy = { ...prev };
+      delete copy[ski.id];
+      return copy;
+    });
+    showToast(`${ski.id} (${ski.rego}) • ${deltaText}`);
   };
 
   const handlePrecheckFail = async (ski) => {
+    const prevHours = Number(ski.current_hours) || 0;
     const rawVal = precheckDrafts[ski.id];
-    const newHours = rawVal !== undefined && rawVal !== '' ? Number(rawVal) : Number(ski.current_hours);
-    const reason = precheckNotes[ski.id] || 'Failed morning pre-check - Tagged out at ramp';
+    const parsed = rawVal !== undefined && rawVal !== '' ? Number(rawVal) : prevHours;
+
+    if (!isNaN(parsed) && !isAdmin && parsed < prevHours) {
+      showToast(`Hours can only go up (current: ${prevHours}h)`);
+      return;
+    }
+
+    const finalHours = !isNaN(parsed) && parsed >= 0 ? parsed : prevHours;
+    const deltaText = formatDeltaSummary(prevHours, finalHours);
+    const reason = precheckNotes[ski.id] || `Tagged out at ramp (${deltaText})`;
 
     const updatedSki = {
       ...ski,
-      current_hours: isNaN(newHours) ? ski.current_hours : newHours,
+      current_hours: finalHours,
       status: 'breakdown',
       last_precheck_at: new Date().toISOString()
     };
@@ -290,15 +463,25 @@ export default function App() {
       hin: ski.hin,
       rego: ski.rego,
       log_type: 'Breakdown',
-      engine_hours: updatedSki.current_hours,
+      engine_hours: finalHours,
+      hours_delta: deltaText,
       notes: reason,
       parts_used: ''
     });
 
-    showToast(`${ski.id} TAGGED OUT (Breakdown logged)`);
+    showToast(`${ski.id} TAGGED OUT (${deltaText})`);
   };
 
-  const exportCSV = () => {
+  const filteredLogs = useMemo(() => {
+    if (logFilter === 'all') return logs;
+    if (logFilter === 'service') return logs.filter((l) => l.log_type?.includes('Service'));
+    if (logFilter === 'breakdown') return logs.filter((l) => l.log_type?.includes('Breakdown'));
+    if (logFilter === 'parts') return logs.filter((l) => l.parts_used && l.parts_used.trim().length > 0);
+    if (logFilter === 'precheck') return logs.filter((l) => l.log_type === 'Morning Pre-Check');
+    return logs;
+  }, [logs, logFilter]);
+
+  const exportFleetCSV = () => {
     const headers = [
       'Unit',
       'Rego',
@@ -315,27 +498,261 @@ export default function App() {
     const rows = fleet.map((s) => {
       const m = getServiceMetrics(s);
       return [
-        s.id,
-        s.rego,
-        s.hin,
-        s.model,
-        s.current_hours,
-        m.next100Due,
-        m.rem100,
-        m.next200Due,
-        m.rem200,
-        m.label,
-        s.status.toUpperCase()
+        escapeCSV(s.id),
+        escapeCSV(s.rego),
+        escapeCSV(s.hin),
+        escapeCSV(s.model),
+        escapeCSV(s.current_hours),
+        escapeCSV(m.next100Due),
+        escapeCSV(m.rem100),
+        escapeCSV(m.next200Due),
+        escapeCSV(m.rem200),
+        escapeCSV(m.label),
+        escapeCSV(s.status.toUpperCase())
       ].join(',');
     });
-    const csvContent = 'data:text/csv;charset=utf-8,' + [headers.join(','), ...rows].join('\n');
-    const encodedUri = encodeURI(csvContent);
+    const footer = ['', [escapeCSV(COPYRIGHT_NOTICE)].join(',')];
+    const csvContent = [headers.join(','), ...rows, ...footer].join('\n');
+    const blob = new Blob([csvContent], { type: 'text/csv;charset=utf-8;' });
+    const url = URL.createObjectURL(blob);
     const link = document.createElement('a');
-    link.setAttribute('href', encodedUri);
-    link.setAttribute('download', `JetSki_Fleet_${new Date().toISOString().slice(0, 10)}.csv`);
+    link.href = url;
+    link.download = `SEADUDE_Fleet_Overview_${new Date().toISOString().slice(0, 10)}.csv`;
     document.body.appendChild(link);
     link.click();
     document.body.removeChild(link);
+    URL.revokeObjectURL(url);
+  };
+
+  const exportSingleSkiCSV = async (ski) => {
+    let skiLogs = logs.filter((l) => l.jetski_id === ski.id);
+    if (cloudConnected && supabase) {
+      const { data } = await supabase
+        .from('maintenance_logs')
+        .select('*')
+        .eq('jetski_id', ski.id)
+        .order('created_at', { ascending: true });
+      if (data && data.length > 0) {
+        skiLogs = data;
+      }
+    } else {
+      skiLogs = [...skiLogs].reverse();
+    }
+
+    const m = getServiceMetrics(ski);
+    const summaryBlock = [
+      [`${BRAND_MARK} WARRANTY & SERVICE RECORD REPORT`],
+      ['Issued By', 'Seadude JetSki Service PTY LTD'],
+      ['Generated Date', new Date().toLocaleString()],
+      ['Unit Number', ski.id],
+      ['Registration (Rego)', ski.rego],
+      ['Hull Identification Number (HIN)', ski.hin],
+      ['Model', ski.model],
+      ['Current Engine Hours', `${ski.current_hours}h`],
+      ['Last 100hr Service Milestone', `${ski.last_100hr_service}h (Next Due @ ${m.next100Due}h)`],
+      ['Last 200hr Service Milestone', `${ski.last_200hr_service}h (Next Due @ ${m.next200Due}h)`],
+      ['Current Operational Status', ski.status.toUpperCase()],
+      []
+    ].map((row) => row.map(escapeCSV).join(','));
+
+    const tableHeaders = [
+      'Date & Time',
+      'Unit',
+      'Rego',
+      'HIN',
+      'Record Type',
+      'Engine Hours',
+      'Hours Change',
+      'Work / Inspection Notes',
+      'Parts Used',
+      'Technician / Logged By'
+    ].map(escapeCSV).join(',');
+
+    const tableRows =
+      skiLogs.length > 0
+        ? skiLogs.map((l) =>
+            [
+              escapeCSV(new Date(l.created_at).toLocaleString()),
+              escapeCSV(l.jetski_id),
+              escapeCSV(l.rego || ski.rego),
+              escapeCSV(l.hin || ski.hin),
+              escapeCSV(l.log_type),
+              escapeCSV(`${l.engine_hours}h`),
+              escapeCSV(l.hours_delta || `${l.engine_hours}h`),
+              escapeCSV(l.notes || ''),
+              escapeCSV(l.parts_used || ''),
+              escapeCSV(l.logged_by || 'Recorded')
+            ].join(',')
+          )
+        : [[escapeCSV('No historical entries recorded yet'), '', '', '', '', '', '', '', '', ''].join(',')];
+
+    const footerBlock = ['', escapeCSV(COPYRIGHT_NOTICE)];
+    const csvString = [...summaryBlock, tableHeaders, ...tableRows, ...footerBlock].join('\n');
+    const blob = new Blob([csvString], { type: 'text/csv;charset=utf-8;' });
+    const url = URL.createObjectURL(blob);
+    const link = document.createElement('a');
+    link.href = url;
+    link.download = `SEADUDE_Warranty_${ski.id}_${ski.rego}_${ski.hin}_${new Date().toISOString().slice(0, 10)}.csv`;
+    document.body.appendChild(link);
+    link.click();
+    document.body.removeChild(link);
+    URL.revokeObjectURL(url);
+    showToast(`Downloaded CSV for ${ski.id} (${ski.rego})`);
+  };
+
+  const exportSingleSkiPDF = async (ski) => {
+    let skiLogs = logs.filter((l) => l.jetski_id === ski.id);
+    if (cloudConnected && supabase) {
+      const { data } = await supabase
+        .from('maintenance_logs')
+        .select('*')
+        .eq('jetski_id', ski.id)
+        .order('created_at', { ascending: true });
+      if (data && data.length > 0) {
+        skiLogs = data;
+      }
+    } else {
+      skiLogs = [...skiLogs].reverse();
+    }
+
+    const m = getServiceMetrics(ski);
+    const rowsHtml =
+      skiLogs.length > 0
+        ? skiLogs
+            .map(
+              (l) => `
+          <tr>
+            <td>${escapeHTML(new Date(l.created_at).toLocaleString())}</td>
+            <td><strong>${escapeHTML(l.log_type)}</strong></td>
+            <td style="font-family:monospace;">${escapeHTML(l.hours_delta || `${l.engine_hours}h`)}</td>
+            <td>${escapeHTML(l.notes || '-')}</td>
+            <td>${escapeHTML(l.parts_used || '-')}</td>
+            <td>${escapeHTML(l.logged_by || '-')}</td>
+          </tr>
+        `
+            )
+            .join('')
+        : `<tr><td colspan="6" style="text-align:center;color:#64748b;padding:16px;">No maintenance or pre-check entries logged yet.</td></tr>`;
+
+    const htmlDoc = `<!doctype html>
+<html>
+<head>
+  <meta charset="utf-8" />
+  <title>${escapeHTML(BRAND_MARK)} Warranty Service Record - ${escapeHTML(ski.id)} (${escapeHTML(ski.rego)})</title>
+  <style>
+    body { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; color: #0f172a; margin: 28px; font-size: 12px; }
+    .header { display: flex; justify-content: space-between; align-items: flex-start; border-bottom: 2px solid #0f172a; padding-bottom: 12px; margin-bottom: 18px; }
+    .brand { font-size: 11px; font-weight: 800; letter-spacing: 0.08em; text-transform: uppercase; color: #b45309; margin-bottom: 4px; }
+    .title { font-size: 20px; font-weight: 800; margin: 0; }
+    .subtitle { color: #475569; margin-top: 4px; font-size: 12px; }
+    .grid { display: grid; grid-template-columns: repeat(3, 1fr); gap: 10px; margin-bottom: 18px; }
+    .box { border: 1px solid #cbd5e1; border-radius: 8px; padding: 10px; background: #f8fafc; }
+    .box-label { font-size: 10px; text-transform: uppercase; color: #64748b; font-weight: 700; }
+    .box-val { font-size: 14px; font-weight: 700; margin-top: 3px; font-family: monospace; }
+    table { width: 100%; border-collapse: collapse; margin-top: 8px; }
+    th { background: #0f172a; color: #fff; text-align: left; padding: 8px; font-size: 11px; }
+    td { border-bottom: 1px solid #e2e8f0; padding: 8px; vertical-align: top; }
+    tr:nth-child(even) td { background: #f8fafc; }
+    .footer { margin-top: 24px; font-size: 10px; color: #475569; border-top: 1px solid #cbd5e1; padding-top: 10px; display: flex; justify-content: space-between; gap: 12px; flex-wrap: wrap; }
+    @media print {
+      body { margin: 12mm; }
+      .no-print { display: none; }
+    }
+  </style>
+</head>
+<body>
+  <div class="no-print" style="background:#fef3c7;border:1px solid #f59e0b;padding:10px 14px;border-radius:8px;margin-bottom:16px;display:flex;justify-content:space-between;align-items:center;">
+    <span><strong>Warranty Report Ready:</strong> Tap Print / Save as PDF to save or share this record.</span>
+    <button onclick="window.print()" style="background:#0f172a;color:#fff;border:none;padding:8px 14px;border-radius:6px;font-weight:700;cursor:pointer;">Print / Save PDF</button>
+  </div>
+
+  <div class="header">
+    <div>
+      <div class="brand">${escapeHTML(BRAND_MARK)} • Seadude JetSki Service PTY LTD</div>
+      <h1 class="title">JetSki Maintenance &amp; Warranty Service Record</h1>
+      <div class="subtitle">Official Fleet Log Export • Generated ${escapeHTML(new Date().toLocaleString())}</div>
+    </div>
+    <div style="text-align:right;">
+      <div style="font-size:18px;font-weight:800;">${escapeHTML(ski.id)}</div>
+      <div style="font-family:monospace;font-weight:700;color:#b45309;">Rego: ${escapeHTML(ski.rego)}</div>
+    </div>
+  </div>
+
+  <div class="grid">
+    <div class="box">
+      <div class="box-label">Hull Identification Number (HIN)</div>
+      <div class="box-val">${escapeHTML(ski.hin)}</div>
+    </div>
+    <div class="box">
+      <div class="box-label">Model &amp; Status</div>
+      <div class="box-val" style="font-family:inherit;">${escapeHTML(ski.model)} (${escapeHTML(ski.status.toUpperCase())})</div>
+    </div>
+    <div class="box">
+      <div class="box-label">Current Engine Hours</div>
+      <div class="box-val">${escapeHTML(ski.current_hours)} hrs</div>
+    </div>
+    <div class="box">
+      <div class="box-label">100hr Service Interval</div>
+      <div class="box-val">Last: ${escapeHTML(ski.last_100hr_service)}h • Next: ${escapeHTML(m.next100Due)}h</div>
+    </div>
+    <div class="box">
+      <div class="box-label">200hr Service Interval</div>
+      <div class="box-val">Last: ${escapeHTML(ski.last_200hr_service)}h • Next: ${escapeHTML(m.next200Due)}h</div>
+    </div>
+    <div class="box">
+      <div class="box-label">Total Logged Entries</div>
+      <div class="box-val">${skiLogs.length} records</div>
+    </div>
+  </div>
+
+  <table>
+    <thead>
+      <tr>
+        <th style="width:16%;">Date &amp; Time</th>
+        <th style="width:15%;">Type</th>
+        <th style="width:16%;">Hours / Delta</th>
+        <th style="width:25%;">Service / Inspection Notes</th>
+        <th style="width:16%;">Parts Used</th>
+        <th style="width:12%;">Logged By</th>
+      </tr>
+    </thead>
+    <tbody>
+      ${rowsHtml}
+    </tbody>
+  </table>
+
+  <div class="footer">
+    <span>Unit: ${escapeHTML(ski.id)} | Rego: ${escapeHTML(ski.rego)} | HIN: ${escapeHTML(ski.hin)}</span>
+    <span>${escapeHTML(COPYRIGHT_NOTICE)}</span>
+  </div>
+</body>
+</html>`;
+
+    const printWin = window.open('', '_blank');
+    if (printWin) {
+      printWin.document.open();
+      printWin.document.write(htmlDoc);
+      printWin.document.close();
+      setTimeout(() => {
+        try {
+          printWin.focus();
+          printWin.print();
+        } catch {
+          // User can tap Print button inside opened tab on iOS
+        }
+      }, 350);
+    } else {
+      const blob = new Blob([htmlDoc], { type: 'text/html;charset=utf-8;' });
+      const url = URL.createObjectURL(blob);
+      const link = document.createElement('a');
+      link.href = url;
+      link.download = `SEADUDE_Warranty_${ski.id}_${ski.rego}.html`;
+      document.body.appendChild(link);
+      link.click();
+      document.body.removeChild(link);
+      URL.revokeObjectURL(url);
+      showToast(`Downloaded printable report for ${ski.id}`);
+    }
   };
 
   if (loading) {
@@ -346,45 +763,75 @@ export default function App() {
     );
   }
 
+  if (!currentUser) {
+    return <LoginScreen users={users} onLogin={handleLogin} cloudConnected={cloudConnected} />;
+  }
+
+  const precheckList = fleet.filter((ski) => {
+    if (!onlyUncheckedMorning) return true;
+    const checkedToday =
+      ski.last_precheck_at && new Date(ski.last_precheck_at).toDateString() === new Date().toDateString();
+    return !checkedToday;
+  });
+
   return (
-    <div className="min-h-screen bg-slate-950 text-slate-100 pb-24">
+    <div className="min-h-screen bg-slate-950 text-slate-100 pb-24 flex flex-col">
       <header className="sticky top-0 z-30 bg-slate-900/95 backdrop-blur border-b border-slate-800 px-4 py-3">
-        <div className="max-w-5xl mx-auto flex items-center justify-between">
-          <div>
-            <h1 className="text-lg font-bold tracking-tight text-white flex items-center gap-2">
-              <Wrench className="w-5 h-5 text-amber-500" />
-              JetSki Fleet Manager
+        <div className="max-w-5xl mx-auto flex items-center justify-between gap-2">
+          <div className="min-w-0">
+            <h1 className="text-base sm:text-lg font-bold tracking-tight text-white flex items-center gap-2">
+              <Wrench className="w-5 h-5 text-amber-500 shrink-0" />
+              <span className="truncate">{BRAND_MARK} Fleet Manager</span>
             </h1>
-            <p className="text-xs text-slate-400 flex items-center gap-1.5 mt-0.5">
-              {cloudConnected ? (
-                <>
-                  <Cloud className="w-3.5 h-3.5 text-emerald-400" /> Cloud Sync Active (34 Skis)
-                </>
-              ) : (
-                <>
-                  <CloudOff className="w-3.5 h-3.5 text-amber-400" /> Saved on Device (Ready for Cloud)
-                </>
-              )}
-            </p>
+            <div className="text-[11px] text-slate-400 flex items-center gap-2 mt-0.5 flex-wrap">
+              <span className="flex items-center gap-1">
+                {cloudConnected ? (
+                  <>
+                    <Cloud className="w-3 h-3 text-emerald-400" /> Cloud Sync
+                  </>
+                ) : (
+                  <>
+                    <CloudOff className="w-3 h-3 text-amber-400" /> Local Mode
+                  </>
+                )}
+              </span>
+              <span>•</span>
+              <span className={`font-semibold flex items-center gap-1 ${isAdmin ? 'text-amber-400' : 'text-sky-400'}`}>
+                {isAdmin ? <ShieldCheck className="w-3 h-3" /> : <User className="w-3 h-3" />}
+                {currentUser.display_name} ({isAdmin ? 'Admin' : 'Staff'})
+              </span>
+            </div>
           </div>
-          <button
-            onClick={exportCSV}
-            className="flex items-center gap-1.5 bg-slate-800 hover:bg-slate-700 active:scale-95 text-slate-200 text-xs font-medium px-3 py-2 rounded-lg border border-slate-700 transition"
-          >
-            <Download className="w-4 h-4" />
-            <span className="hidden sm:inline">Export CSV</span>
-          </button>
+
+          <div className="flex items-center gap-2 shrink-0">
+            <button
+              onClick={exportFleetCSV}
+              className="flex items-center gap-1.5 bg-slate-800 hover:bg-slate-700 active:scale-95 text-slate-200 text-xs font-medium px-2.5 py-2 rounded-lg border border-slate-700 transition"
+              title="Export Full Fleet Overview CSV"
+            >
+              <Download className="w-4 h-4" />
+              <span className="hidden sm:inline">Fleet CSV</span>
+            </button>
+            <button
+              onClick={handleLogout}
+              className="flex items-center gap-1 bg-slate-800 hover:bg-slate-700 active:scale-95 text-slate-300 text-xs font-medium px-2.5 py-2 rounded-lg border border-slate-700 transition"
+              title="Sign Out"
+            >
+              <LogOut className="w-4 h-4" />
+              <span className="hidden sm:inline">Lock</span>
+            </button>
+          </div>
         </div>
       </header>
 
       {toast && (
-        <div className="fixed top-16 left-1/2 -translate-x-1/2 z-50 bg-slate-800 border border-amber-500/50 text-white px-4 py-2.5 rounded-full shadow-2xl text-sm font-medium flex items-center gap-2">
+        <div className="fixed top-16 left-1/2 -translate-x-1/2 z-50 bg-slate-800 border border-amber-500/50 text-white px-4 py-2.5 rounded-full shadow-2xl text-sm font-medium flex items-center gap-2 max-w-[90vw]">
           <CheckCircle2 className="w-4 h-4 text-amber-400 shrink-0" />
-          {toast}
+          <span className="truncate">{toast}</span>
         </div>
       )}
 
-      <main className="max-w-5xl mx-auto px-4 pt-4">
+      <main className="max-w-5xl w-full mx-auto px-4 pt-4 flex-1">
         {activeTab === 'fleet' && (
           <>
             <div className="grid grid-cols-5 gap-2 mb-4">
@@ -455,14 +902,23 @@ export default function App() {
                 type="text"
                 value={searchQuery}
                 onChange={(e) => setSearchQuery(e.target.value)}
-                placeholder="Search Unit (SKI-01), Rego (WHI01Q), or HIN..."
-                className="w-full bg-slate-900 border border-slate-800 rounded-xl pl-10 pr-4 py-3 text-sm text-white placeholder-slate-500 focus:outline-none focus:border-amber-500"
+                placeholder="Quick search Unit (SKI-01), Rego (WHI01Q), or HIN..."
+                className="w-full bg-slate-900 border border-slate-800 rounded-xl pl-10 pr-9 py-3 text-sm text-white placeholder-slate-500 focus:outline-none focus:border-amber-500"
               />
+              {searchQuery && (
+                <button
+                  onClick={() => setSearchQuery('')}
+                  className="absolute right-3 top-1/2 -translate-y-1/2 text-slate-400 hover:text-white"
+                  aria-label="Clear search"
+                >
+                  <X className="w-4 h-4" />
+                </button>
+              )}
             </div>
 
             <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-3">
               {processedFleet.map((ski) => {
-                const { tier, rem100, rem200, label } = ski.metrics;
+                const { tier, next100Due, next200Due, rem100, rem200, label } = ski.metrics;
 
                 let cardClasses = 'bg-slate-900 border-slate-800 text-slate-100';
                 let badgeClasses = 'bg-emerald-500/20 text-emerald-300 border-emerald-500/30';
@@ -513,13 +969,13 @@ export default function App() {
 
                     <div className="grid grid-cols-2 gap-2 text-xs mt-2">
                       <div className="bg-black/25 rounded-lg p-2">
-                        <div className="opacity-70 text-[10px] uppercase">100hr Service</div>
+                        <div className="opacity-70 text-[10px] uppercase">100hr @ {next100Due}h</div>
                         <div className="font-bold font-mono mt-0.5">
                           {rem100 < 0 ? `${Math.abs(rem100)}h OVERDUE` : `${rem100}h left`}
                         </div>
                       </div>
                       <div className="bg-black/25 rounded-lg p-2">
-                        <div className="opacity-70 text-[10px] uppercase">200hr Service</div>
+                        <div className="opacity-70 text-[10px] uppercase">200hr @ {next200Due}h</div>
                         <div className="font-bold font-mono mt-0.5">
                           {rem200 < 0 ? `${Math.abs(rem200)}h OVERDUE` : `${rem200}h left`}
                         </div>
@@ -535,22 +991,46 @@ export default function App() {
         {activeTab === 'precheck' && (
           <div>
             <div className="bg-slate-900 border border-slate-800 rounded-2xl p-4 mb-4">
-              <h2 className="text-base font-bold text-white flex items-center gap-2">
-                <ClipboardCheck className="w-5 h-5 text-amber-400" />
-                Morning Ramp Pre-Check
-              </h2>
-              <p className="text-xs text-slate-400 mt-1">
-                Enter today&apos;s dash hours and tap <strong className="text-emerald-400">Pass</strong> to log daily check, or{' '}
-                <strong className="text-red-400">Tag Out</strong> to log a breakdown.
-              </p>
+              <div className="flex items-center justify-between gap-2 flex-wrap">
+                <div>
+                  <h2 className="text-base font-bold text-white flex items-center gap-2">
+                    <ClipboardCheck className="w-5 h-5 text-amber-400" />
+                    Morning Ramp Pre-Check
+                  </h2>
+                  <p className="text-xs text-slate-400 mt-1">
+                    Checked today: <strong className="text-emerald-400">{counts.checkedToday} / {fleet.length}</strong> skis.
+                    {!isAdmin && ' Hours can only increase.'}
+                  </p>
+                </div>
+
+                <button
+                  onClick={() => setOnlyUncheckedMorning(!onlyUncheckedMorning)}
+                  className={`text-xs font-semibold px-3 py-2 rounded-xl border transition ${
+                    onlyUncheckedMorning
+                      ? 'bg-amber-500 text-slate-950 border-amber-400'
+                      : 'bg-slate-800 text-slate-300 border-slate-700'
+                  }`}
+                >
+                  {onlyUncheckedMorning ? 'Showing Unchecked Only' : 'Show Unchecked Only'}
+                </button>
+              </div>
             </div>
 
             <div className="space-y-2.5">
-              {fleet.map((ski) => {
+              {precheckList.map((ski) => {
                 const { tier, lowestRem } = getServiceMetrics(ski);
                 const checkedToday =
                   ski.last_precheck_at &&
                   new Date(ski.last_precheck_at).toDateString() === new Date().toDateString();
+
+                const draftNum = Number(precheckDrafts[ski.id]);
+                const hasValidDraft =
+                  precheckDrafts[ski.id] !== undefined &&
+                  precheckDrafts[ski.id] !== '' &&
+                  !isNaN(draftNum);
+                const diffPreview = hasValidDraft
+                  ? Number((draftNum - Number(ski.current_hours)).toFixed(1))
+                  : 0;
 
                 let borderHighlight = 'border-slate-800 bg-slate-900';
                 if (tier === 'black') borderHighlight = 'border-white bg-black';
@@ -572,7 +1052,13 @@ export default function App() {
                         )}
                       </div>
                       <div className="text-xs font-mono text-slate-400">
-                        Prev: <strong className="text-white">{ski.current_hours}h</strong> •{' '}
+                        Prev: <strong className="text-white">{ski.current_hours}h</strong>
+                        {hasValidDraft && diffPreview !== 0 && (
+                          <span className={`ml-1.5 font-bold ${diffPreview > 0 ? 'text-emerald-400' : 'text-amber-400'}`}>
+                            ({diffPreview > 0 ? `+${diffPreview}h` : `${diffPreview}h`})
+                          </span>
+                        )}{' '}
+                        •{' '}
                         <span className={lowestRem <= 20 ? 'text-amber-400 font-bold' : ''}>
                           {lowestRem < 0 ? `${Math.abs(lowestRem)}h overdue` : `${lowestRem}h to svc`}
                         </span>
@@ -583,6 +1069,7 @@ export default function App() {
                       <input
                         type="number"
                         step="0.1"
+                        min={!isAdmin ? ski.current_hours : 0}
                         inputMode="decimal"
                         placeholder={String(ski.current_hours)}
                         value={precheckDrafts[ski.id] ?? ''}
@@ -608,7 +1095,7 @@ export default function App() {
                       </button>
                       <button
                         onClick={() => handlePrecheckFail(ski)}
-                        className="bg-red-600/90 hover:bg-red-500 active:scale-95 text-white font-bold text-xs px-3 py-2.5 rounded-lg shrink-0"
+                        className="bg-red-600/90 hover:bg-red-500 active:scale-95 text-white font-bold text-xs px-3.5 py-2.5 rounded-lg shrink-0"
                       >
                         Tag Out
                       </button>
@@ -622,30 +1109,54 @@ export default function App() {
 
         {activeTab === 'logs' && (
           <div>
-            <h2 className="text-base font-bold text-white mb-3 flex items-center gap-2">
-              <History className="w-5 h-5 text-amber-400" />
-              Maintenance, Breakdowns & Parts Log
-            </h2>
-            {logs.length === 0 ? (
+            <div className="flex items-center justify-between gap-2 mb-3 flex-wrap">
+              <h2 className="text-base font-bold text-white flex items-center gap-2">
+                <History className="w-5 h-5 text-amber-400" />
+                Maintenance, Breakdowns & Parts Log
+              </h2>
+              <div className="flex items-center gap-1.5 overflow-x-auto pb-1">
+                {[
+                  { id: 'all', label: 'All' },
+                  { id: 'precheck', label: 'Pre-Checks' },
+                  { id: 'service', label: 'Services' },
+                  { id: 'breakdown', label: 'Breakdowns' },
+                  { id: 'parts', label: 'Parts Used' }
+                ].map((f) => (
+                  <button
+                    key={f.id}
+                    onClick={() => setLogFilter(f.id)}
+                    className={`text-xs font-semibold px-2.5 py-1.5 rounded-lg border shrink-0 transition ${
+                      logFilter === f.id
+                        ? 'bg-amber-500 text-slate-950 border-amber-400'
+                        : 'bg-slate-900 text-slate-300 border-slate-800'
+                    }`}
+                  >
+                    {f.label}
+                  </button>
+                ))}
+              </div>
+            </div>
+
+            {filteredLogs.length === 0 ? (
               <div className="bg-slate-900 border border-slate-800 rounded-2xl p-8 text-center text-slate-400 text-sm">
-                No service or pre-check logs recorded yet. Update hours or complete a service on any ski to populate history.
+                No matching logs recorded yet.
               </div>
             ) : (
               <div className="space-y-2.5">
-                {logs.map((log) => (
+                {filteredLogs.map((log) => (
                   <div
                     key={log.id}
                     className="bg-slate-900 border border-slate-800 rounded-xl p-3.5 text-sm"
                   >
-                    <div className="flex items-center justify-between mb-1">
-                      <div className="flex items-center gap-2">
+                    <div className="flex items-center justify-between gap-2 mb-1">
+                      <div className="flex items-center gap-2 flex-wrap">
                         <span className="font-bold text-white">{log.jetski_id}</span>
                         <span className="text-xs font-mono text-slate-400">{log.rego}</span>
                         <span
                           className={`text-[11px] font-semibold px-2 py-0.5 rounded-full ${
-                            log.log_type === 'Breakdown'
+                            log.log_type?.includes('Breakdown')
                               ? 'bg-red-500/20 text-red-300'
-                              : log.log_type.includes('Service')
+                              : log.log_type?.includes('Service')
                               ? 'bg-amber-500/20 text-amber-300'
                               : 'bg-slate-800 text-slate-300'
                           }`}
@@ -653,7 +1164,9 @@ export default function App() {
                           {log.log_type}
                         </span>
                       </div>
-                      <span className="text-xs font-mono text-slate-400">{log.engine_hours}h</span>
+                      <span className="text-xs font-mono font-bold text-emerald-400 shrink-0">
+                        {log.hours_delta || `${log.engine_hours}h`}
+                      </span>
                     </div>
                     {log.notes && <p className="text-slate-300 text-xs mt-1">{log.notes}</p>}
                     {log.parts_used && (
@@ -662,8 +1175,9 @@ export default function App() {
                         <span>Parts: {log.parts_used}</span>
                       </div>
                     )}
-                    <div className="text-[10px] text-slate-500 mt-1.5">
-                      {new Date(log.created_at).toLocaleString()}
+                    <div className="text-[10px] text-slate-500 mt-1.5 flex items-center justify-between">
+                      <span>{new Date(log.created_at).toLocaleString()}</span>
+                      {log.logged_by && <span className="text-slate-400 font-medium">By: {log.logged_by}</span>}
                     </div>
                   </div>
                 ))}
@@ -671,25 +1185,52 @@ export default function App() {
             )}
           </div>
         )}
+
+        {activeTab === 'admin' && isAdmin && (
+          <AdminPanel
+            users={users}
+            setUsers={setUsers}
+            cloudConnected={cloudConnected}
+            onResetAllHours={handleResetAllHours}
+            showToast={showToast}
+          />
+        )}
+
+        {/* Copyright & Trade Mark Footer */}
+        <footer className="mt-8 mb-4 pt-4 border-t border-slate-800/80 text-center text-[11px] text-slate-500">
+          {COPYRIGHT_NOTICE}
+        </footer>
       </main>
 
       {selectedSki && (
         <SkiDetailModal
           ski={selectedSki}
+          isAdmin={isAdmin}
           logs={logs.filter((l) => l.jetski_id === selectedSki.id)}
           onClose={() => setSelectedSki(null)}
-          onUpdateSki={async (updated, logEntry) => {
-            const updatedFleet = fleet.map((s) => (s.id === updated.id ? updated : s));
-            await saveFleetState(updatedFleet, updated);
+          onExportCSV={() => exportSingleSkiCSV(selectedSki)}
+          onExportPDF={() => exportSingleSkiPDF(selectedSki)}
+          onUpdateSki={async (updated, oldId, logEntry) => {
+            const updatedFleet = fleet.map((s) => (s.id === oldId ? updated : s));
+            setFleet(updatedFleet);
+            localStorage.setItem('jetski_fleet_v1', JSON.stringify(updatedFleet));
+
+            if (cloudConnected && supabase) {
+              if (oldId !== updated.id) {
+                await supabase.from('jetskis').delete().eq('id', oldId);
+              }
+              await supabase.from('jetskis').upsert(updated);
+            }
+
             if (logEntry) await addLogEntry(logEntry);
             setSelectedSki(updated);
-            showToast(`${updated.id} updated`);
+            showToast(`${updated.id} • ${logEntry?.hours_delta || `${updated.current_hours}h`}`);
           }}
         />
       )}
 
       <nav className="fixed bottom-0 inset-x-0 z-30 bg-slate-900/95 backdrop-blur border-t border-slate-800 pb-[env(safe-area-inset-bottom)]">
-        <div className="max-w-md mx-auto grid grid-cols-3 h-16">
+        <div className={`max-w-md mx-auto grid ${isAdmin ? 'grid-cols-4' : 'grid-cols-3'} h-16`}>
           <button
             onClick={() => setActiveTab('fleet')}
             className={`flex flex-col items-center justify-center gap-1 text-xs font-medium ${
@@ -719,34 +1260,380 @@ export default function App() {
             <History className="w-5 h-5" />
             <span>Logs & Parts</span>
           </button>
+
+          {isAdmin && (
+            <button
+              onClick={() => setActiveTab('admin')}
+              className={`flex flex-col items-center justify-center gap-1 text-xs font-medium ${
+                activeTab === 'admin' ? 'text-amber-400' : 'text-slate-400'
+              }`}
+            >
+              <ShieldCheck className="w-5 h-5" />
+              <span>Admin</span>
+            </button>
+          )}
         </div>
       </nav>
     </div>
   );
 }
 
-function SkiDetailModal({ ski, logs, onClose, onUpdateSki }) {
+function LoginScreen({ users, onLogin, cloudConnected }) {
+  const [username, setUsername] = useState('');
+  const [passcode, setPasscode] = useState('');
+  const [error, setError] = useState('');
+
+  const handleSubmit = (e) => {
+    e.preventDefault();
+    const cleanUser = username.trim().toLowerCase();
+    const cleanPass = passcode.trim();
+
+    const matched = users.find(
+      (u) => u.username.toLowerCase() === cleanUser && String(u.passcode) === cleanPass
+    );
+
+    if (!matched) {
+      setError('Invalid username or passcode');
+      return;
+    }
+
+    setError('');
+    onLogin(matched);
+  };
+
+  return (
+    <div className="min-h-screen bg-slate-950 flex flex-col items-center justify-center p-5">
+      <div className="w-full max-w-sm bg-slate-900 border border-slate-800 rounded-3xl p-6 shadow-2xl">
+        <div className="w-12 h-12 rounded-2xl bg-amber-500/15 border border-amber-500/30 flex items-center justify-center mb-4">
+          <Lock className="w-6 h-6 text-amber-400" />
+        </div>
+
+        <div className="text-[11px] font-extrabold uppercase tracking-wider text-amber-400">
+          {BRAND_MARK}
+        </div>
+        <h1 className="text-xl font-black text-white mt-0.5">JetSki Fleet Login</h1>
+        <p className="text-xs text-slate-400 mt-1">
+          Authorised personnel only. Your login stays active on this device for 7 days.
+        </p>
+
+        <form onSubmit={handleSubmit} className="space-y-3.5 mt-5">
+          <div>
+            <label className="block text-xs font-medium text-slate-300 mb-1">Username</label>
+            <input
+              type="text"
+              autoCapitalize="none"
+              autoCorrect="off"
+              value={username}
+              onChange={(e) => setUsername(e.target.value)}
+              placeholder="e.g. staff or admin"
+              className="w-full bg-slate-950 border border-slate-700 rounded-xl px-3.5 py-3 text-sm text-white placeholder-slate-500 focus:outline-none focus:border-amber-500"
+              required
+            />
+          </div>
+
+          <div>
+            <label className="block text-xs font-medium text-slate-300 mb-1">Passcode</label>
+            <input
+              type="password"
+              inputMode="numeric"
+              value={passcode}
+              onChange={(e) => setPasscode(e.target.value)}
+              placeholder="Enter passcode"
+              className="w-full bg-slate-950 border border-slate-700 rounded-xl px-3.5 py-3 text-sm text-white placeholder-slate-500 focus:outline-none focus:border-amber-500"
+              required
+            />
+          </div>
+
+          {error && (
+            <div className="text-xs text-red-400 bg-red-950/60 border border-red-800/60 rounded-lg px-3 py-2">
+              {error}
+            </div>
+          )}
+
+          <button
+            type="submit"
+            className="w-full bg-amber-500 hover:bg-amber-400 active:scale-[0.99] text-slate-950 font-extrabold py-3 rounded-xl text-sm shadow-lg transition"
+          >
+            Sign In (Stay Logged In 7 Days)
+          </button>
+        </form>
+
+        <div className="mt-5 pt-4 border-t border-slate-800 text-[11px] text-slate-500 flex items-center justify-between">
+          <span>{cloudConnected ? 'Cloud Sync Connected' : 'Local Device Mode'}</span>
+          <span>7-Day Session</span>
+        </div>
+
+        <p className="mt-3 text-[10px] text-center text-slate-500 leading-relaxed">
+          {COPYRIGHT_NOTICE}
+        </p>
+      </div>
+    </div>
+  );
+}
+
+function AdminPanel({ users, setUsers, cloudConnected, onResetAllHours, showToast }) {
+  const [newUsername, setNewUsername] = useState('');
+  const [newDisplayName, setNewDisplayName] = useState('');
+  const [newPasscode, setNewPasscode] = useState('');
+  const [newRole, setNewRole] = useState('user');
+  const [confirmReset, setConfirmReset] = useState(false);
+
+  const handleAddUser = async (e) => {
+    e.preventDefault();
+    const cleanUser = newUsername.trim().toLowerCase();
+    if (!cleanUser || !newPasscode.trim()) return;
+
+    if (users.some((u) => u.username.toLowerCase() === cleanUser)) {
+      showToast('Username already exists');
+      return;
+    }
+
+    const created = {
+      id: typeof crypto !== 'undefined' && crypto.randomUUID ? crypto.randomUUID() : String(Date.now()),
+      username: cleanUser,
+      display_name: newDisplayName.trim() || cleanUser,
+      passcode: newPasscode.trim(),
+      role: newRole
+    };
+
+    const updatedUsers = [...users, created];
+    setUsers(updatedUsers);
+    localStorage.setItem('jetski_users_v1', JSON.stringify(updatedUsers));
+
+    if (cloudConnected && supabase) {
+      await supabase.from('fleet_users').insert(created);
+    }
+
+    setNewUsername('');
+    setNewDisplayName('');
+    setNewPasscode('');
+    setNewRole('user');
+    showToast(`Added login: ${created.username}`);
+  };
+
+  const handleDeleteUser = async (user) => {
+    if (users.filter((u) => u.role === 'admin').length <= 1 && user.role === 'admin') {
+      showToast('Cannot delete the last Admin account');
+      return;
+    }
+    const updated = users.filter((u) => u.id !== user.id);
+    setUsers(updated);
+    localStorage.setItem('jetski_users_v1', JSON.stringify(updated));
+    if (cloudConnected && supabase) {
+      await supabase.from('fleet_users').delete().eq('id', user.id);
+    }
+    showToast(`Removed ${user.username}`);
+  };
+
+  return (
+    <div className="space-y-5">
+      <div className="bg-slate-900 border border-slate-800 rounded-2xl p-4">
+        <h2 className="text-base font-bold text-white flex items-center gap-2">
+          <Users className="w-5 h-5 text-amber-400" />
+          Manage Logins (Staff & Admins)
+        </h2>
+        <p className="text-xs text-slate-400 mt-1">
+          <strong>Staff (User):</strong> Hours can only go up; cannot edit HIN, Rego, or Ski #. Full access to Pre-Checks, Logs, Breakdowns & Parts.
+          <br />
+          <strong>Admin:</strong> Full access to edit HIN, Rego, Ski #, reduce/reset hours, and manage logins.
+        </p>
+
+        <div className="space-y-2 mt-4">
+          {users.map((u) => (
+            <div
+              key={u.id}
+              className="flex items-center justify-between bg-slate-950 border border-slate-800 rounded-xl px-3.5 py-2.5"
+            >
+              <div>
+                <div className="flex items-center gap-2">
+                  <span className="font-bold text-sm text-white">{u.display_name}</span>
+                  <span
+                    className={`text-[10px] uppercase font-bold px-2 py-0.5 rounded-full ${
+                      u.role === 'admin'
+                        ? 'bg-amber-500/20 text-amber-300 border border-amber-500/40'
+                        : 'bg-sky-500/20 text-sky-300 border border-sky-500/40'
+                    }`}
+                  >
+                    {u.role}
+                  </span>
+                </div>
+                <div className="text-xs font-mono text-slate-400 mt-0.5">
+                  User: <span className="text-slate-200">{u.username}</span> • Pass:{' '}
+                  <span className="text-slate-200">{u.passcode}</span>
+                </div>
+              </div>
+              <button
+                onClick={() => handleDeleteUser(u)}
+                className="p-2 rounded-lg text-slate-400 hover:text-red-400 hover:bg-red-950/40"
+                title="Remove user"
+              >
+                <Trash2 className="w-4 h-4" />
+              </button>
+            </div>
+          ))}
+        </div>
+
+        <form onSubmit={handleAddUser} className="mt-4 pt-4 border-t border-slate-800 space-y-3">
+          <div className="text-xs font-bold text-slate-300 flex items-center gap-1.5">
+            <Plus className="w-4 h-4 text-amber-400" /> Add New Login
+          </div>
+          <div className="grid grid-cols-2 gap-2.5">
+            <input
+              type="text"
+              autoCapitalize="none"
+              placeholder="Username (e.g. client1)"
+              value={newUsername}
+              onChange={(e) => setNewUsername(e.target.value)}
+              className="bg-slate-950 border border-slate-700 rounded-xl px-3 py-2.5 text-sm text-white"
+              required
+            />
+            <input
+              type="text"
+              placeholder="Display Name (e.g. Tour Crew)"
+              value={newDisplayName}
+              onChange={(e) => setNewDisplayName(e.target.value)}
+              className="bg-slate-950 border border-slate-700 rounded-xl px-3 py-2.5 text-sm text-white"
+              required
+            />
+            <input
+              type="text"
+              placeholder="Passcode (e.g. 4321)"
+              value={newPasscode}
+              onChange={(e) => setNewPasscode(e.target.value)}
+              className="bg-slate-950 border border-slate-700 rounded-xl px-3 py-2.5 text-sm text-white font-mono"
+              required
+            />
+            <select
+              value={newRole}
+              onChange={(e) => setNewRole(e.target.value)}
+              className="bg-slate-950 border border-slate-700 rounded-xl px-3 py-2.5 text-sm text-white"
+            >
+              <option value="user">Staff (User Role)</option>
+              <option value="admin">Admin (Full Control)</option>
+            </select>
+          </div>
+          <button
+            type="submit"
+            className="w-full bg-amber-500 hover:bg-amber-400 text-slate-950 font-bold py-2.5 rounded-xl text-sm"
+          >
+            Create Login
+          </button>
+        </form>
+      </div>
+
+      <div className="bg-slate-900 border border-red-900/50 rounded-2xl p-4">
+        <h3 className="text-base font-bold text-white flex items-center gap-2">
+          <RotateCcw className="w-5 h-5 text-red-400" />
+          Reset All Fleet Hours to Zero
+        </h3>
+        <p className="text-xs text-slate-400 mt-1">
+          Sets all 34 skis back to <strong>0h</strong>, clears overdue alerts, and marks all skis operational. HINs and Regos are kept intact.
+        </p>
+
+        {!confirmReset ? (
+          <button
+            onClick={() => setConfirmReset(true)}
+            className="mt-3 bg-red-950 hover:bg-red-900 border border-red-700 text-red-200 font-bold text-xs px-4 py-2.5 rounded-xl"
+          >
+            Reset All 34 Skis to 0h...
+          </button>
+        ) : (
+          <div className="mt-3 flex items-center gap-2">
+            <button
+              onClick={async () => {
+                await onResetAllHours();
+                setConfirmReset(false);
+              }}
+              className="bg-red-600 hover:bg-red-500 text-white font-bold text-xs px-4 py-2.5 rounded-xl"
+            >
+              Yes, Reset All to 0h Now
+            </button>
+            <button
+              onClick={() => setConfirmReset(false)}
+              className="bg-slate-800 text-slate-300 font-semibold text-xs px-4 py-2.5 rounded-xl"
+            >
+              Cancel
+            </button>
+          </div>
+        )}
+      </div>
+    </div>
+  );
+}
+
+function SkiDetailModal({ ski, isAdmin, logs, onClose, onExportCSV, onExportPDF, onUpdateSki }) {
+  const prevHours = Number(ski.current_hours) || 0;
   const [hoursInput, setHoursInput] = useState(String(ski.current_hours));
+  const [unitIdInput, setUnitIdInput] = useState(ski.id);
   const [hinInput, setHinInput] = useState(ski.hin);
   const [regoInput, setRegoInput] = useState(ski.rego);
   const [editingDetails, setEditingDetails] = useState(false);
+  const [hoursError, setHoursError] = useState('');
 
   const [actionType, setActionType] = useState('hours');
   const [notes, setNotes] = useState('');
   const [partsUsed, setPartsUsed] = useState('');
 
+  useEffect(() => {
+    setHoursInput(String(ski.current_hours));
+    setUnitIdInput(ski.id);
+    setHinInput(ski.hin);
+    setRegoInput(ski.rego);
+    setHoursError('');
+  }, [ski]);
+
   const metrics = getServiceMetrics(ski);
+
+  const appendQuickPart = (partName) => {
+    setPartsUsed((prev) => {
+      const trimmed = prev.trim();
+      if (!trimmed) return partName;
+      const items = trimmed.split(',').map((s) => s.trim().toLowerCase());
+      if (items.includes(partName.toLowerCase())) return trimmed;
+      return `${trimmed}, ${partName}`;
+    });
+  };
 
   const handleSave = async (e) => {
     e.preventDefault();
     const parsedHours = Number(hoursInput);
-    if (isNaN(parsedHours) || parsedHours < 0) return;
+    if (isNaN(parsedHours) || parsedHours < 0) {
+      setHoursError('Please enter valid engine hours');
+      return;
+    }
+
+    if (!isAdmin && parsedHours < prevHours) {
+      setHoursError(`Hours can only go up from ${prevHours}h (Admin required to lower hours)`);
+      return;
+    }
+
+    setHoursError('');
+    const deltaText = formatDeltaSummary(prevHours, parsedHours);
+
+    let nextLast100 = Number(ski.last_100hr_service) || 0;
+    let nextLast200 = Number(ski.last_200hr_service) || 0;
+
+    if (actionType === 'hours' && prevHours === 0 && parsedHours > 0) {
+      nextLast100 = Math.floor(parsedHours / 100) * 100;
+      nextLast200 = Math.floor(parsedHours / 200) * 200;
+    }
+
+    const finalId = isAdmin ? unitIdInput.trim().toUpperCase() || ski.id : ski.id;
+    const finalHin = isAdmin ? hinInput.trim() || ski.hin : ski.hin;
+    const finalRego = isAdmin ? regoInput.trim().toUpperCase() || ski.rego : ski.rego;
+
+    const numMatch = finalId.match(/(\d+)/);
+    const updatedUnitNum = numMatch ? Number(numMatch[1]) : ski.unit_number;
 
     let updated = {
       ...ski,
-      hin: hinInput.trim(),
-      rego: regoInput.trim().toUpperCase(),
-      current_hours: parsedHours
+      id: finalId,
+      unit_number: updatedUnitNum,
+      hin: finalHin,
+      rego: finalRego,
+      current_hours: parsedHours,
+      last_100hr_service: nextLast100,
+      last_200hr_service: nextLast200
     };
 
     let logEntry = {
@@ -754,33 +1641,36 @@ function SkiDetailModal({ ski, logs, onClose, onUpdateSki }) {
       hin: updated.hin,
       rego: updated.rego,
       engine_hours: parsedHours,
+      hours_delta: deltaText,
       notes,
       parts_used: partsUsed
     };
 
     if (actionType === '100hr') {
-      updated.last_100hr_service = parsedHours;
+      const completedMilestone = Math.max(100, Math.round(parsedHours / 100) * 100);
+      updated.last_100hr_service = completedMilestone;
       logEntry.log_type = '100hr Service';
-      logEntry.notes = notes || 'Completed 100-hour scheduled service';
+      logEntry.notes = notes || `Completed ${completedMilestone}h (100hr interval) • ${deltaText}`;
     } else if (actionType === '200hr') {
-      updated.last_100hr_service = parsedHours;
-      updated.last_200hr_service = parsedHours;
+      const completed200Milestone = Math.max(200, Math.round(parsedHours / 200) * 200);
+      updated.last_100hr_service = completed200Milestone;
+      updated.last_200hr_service = completed200Milestone;
       logEntry.log_type = '200hr Service';
-      logEntry.notes = notes || 'Completed 200-hour major service';
+      logEntry.notes = notes || `Completed ${completed200Milestone}h (200hr interval) • ${deltaText}`;
     } else if (actionType === 'breakdown') {
       updated.status = ski.status === 'breakdown' ? 'operational' : 'breakdown';
       logEntry.log_type = updated.status === 'breakdown' ? 'Breakdown' : 'Breakdown Resolved';
       logEntry.notes =
         notes ||
         (updated.status === 'breakdown'
-          ? 'Breakdown reported - ski out of service'
-          : 'Repaired and returned to service');
+          ? `Breakdown reported (${deltaText})`
+          : `Repaired & returned to service (${deltaText})`);
     } else {
       logEntry.log_type = 'Hours Update';
-      logEntry.notes = notes || `Updated engine hours to ${parsedHours}h`;
+      logEntry.notes = notes || `Hours updated: ${deltaText}`;
     }
 
-    await onUpdateSki(updated, logEntry);
+    await onUpdateSki(updated, ski.id, logEntry);
     setNotes('');
     setPartsUsed('');
   };
@@ -788,7 +1678,7 @@ function SkiDetailModal({ ski, logs, onClose, onUpdateSki }) {
   return (
     <div className="fixed inset-0 z-50 bg-black/80 backdrop-blur-sm flex items-end sm:items-center justify-center p-0 sm:p-4">
       <div className="bg-slate-900 border border-slate-700 w-full max-w-lg rounded-t-3xl sm:rounded-2xl max-h-[90vh] overflow-y-auto p-5">
-        <div className="flex items-start justify-between mb-4">
+        <div className="flex items-start justify-between mb-3">
           <div>
             <div className="flex items-center gap-2">
               <h3 className="text-xl font-black text-white">{ski.id}</h3>
@@ -799,12 +1689,21 @@ function SkiDetailModal({ ski, logs, onClose, onUpdateSki }) {
             <p className="text-xs font-mono text-slate-400 mt-0.5">HIN: {ski.hin}</p>
           </div>
           <div className="flex items-center gap-2">
-            <button
-              onClick={() => setEditingDetails(!editingDetails)}
-              className="text-xs bg-slate-800 hover:bg-slate-700 text-slate-300 px-2.5 py-1.5 rounded-lg"
-            >
-              {editingDetails ? 'Done' : 'Edit HIN/Rego'}
-            </button>
+            {isAdmin ? (
+              <button
+                onClick={() => setEditingDetails(!editingDetails)}
+                className="text-xs bg-slate-800 hover:bg-slate-700 text-amber-300 border border-amber-500/30 px-2.5 py-1.5 rounded-lg font-medium"
+              >
+                {editingDetails ? 'Done' : 'Edit Ski # / HIN / Rego'}
+              </button>
+            ) : (
+              <span
+                className="text-[11px] bg-slate-950 border border-slate-800 text-slate-500 px-2.5 py-1.5 rounded-lg flex items-center gap-1"
+                title="Only Admin can edit Ski #, HIN & Rego"
+              >
+                <Lock className="w-3 h-3" /> Details Locked
+              </span>
+            )}
             <button
               onClick={onClose}
               className="p-1.5 rounded-full bg-slate-800 text-slate-400 hover:text-white"
@@ -812,6 +1711,25 @@ function SkiDetailModal({ ski, logs, onClose, onUpdateSki }) {
               <X className="w-5 h-5" />
             </button>
           </div>
+        </div>
+
+        <div className="grid grid-cols-2 gap-2 mb-4 bg-slate-950/80 border border-slate-800 rounded-xl p-2">
+          <button
+            type="button"
+            onClick={onExportPDF}
+            className="flex items-center justify-center gap-1.5 bg-slate-800 hover:bg-slate-700 active:scale-[0.99] text-slate-100 text-xs font-semibold py-2 px-2.5 rounded-lg border border-slate-700 transition"
+          >
+            <FileText className="w-3.5 h-3.5 text-amber-400 shrink-0" />
+            <span>Warranty PDF / Print</span>
+          </button>
+          <button
+            type="button"
+            onClick={onExportCSV}
+            className="flex items-center justify-center gap-1.5 bg-slate-800 hover:bg-slate-700 active:scale-[0.99] text-slate-100 text-xs font-semibold py-2 px-2.5 rounded-lg border border-slate-700 transition"
+          >
+            <FileSpreadsheet className="w-3.5 h-3.5 text-emerald-400 shrink-0" />
+            <span>Warranty CSV</span>
+          </button>
         </div>
 
         <div className="grid grid-cols-2 gap-2.5 mb-4">
@@ -855,15 +1773,24 @@ function SkiDetailModal({ ski, logs, onClose, onUpdateSki }) {
         </div>
 
         <form onSubmit={handleSave} className="space-y-3">
-          {editingDetails && (
-            <div className="grid grid-cols-2 gap-2.5 p-3 bg-slate-950 rounded-xl border border-slate-800">
+          {isAdmin && editingDetails && (
+            <div className="grid grid-cols-3 gap-2 p-3 bg-slate-950 rounded-xl border border-amber-500/30">
+              <div>
+                <label className="block text-[11px] text-slate-400 mb-1">Ski #</label>
+                <input
+                  type="text"
+                  value={unitIdInput}
+                  onChange={(e) => setUnitIdInput(e.target.value)}
+                  className="w-full bg-slate-900 border border-slate-700 rounded-lg px-2.5 py-2 text-xs text-white font-mono"
+                />
+              </div>
               <div>
                 <label className="block text-[11px] text-slate-400 mb-1">Rego</label>
                 <input
                   type="text"
                   value={regoInput}
                   onChange={(e) => setRegoInput(e.target.value)}
-                  className="w-full bg-slate-900 border border-slate-700 rounded-lg px-3 py-2 text-sm text-white font-mono"
+                  className="w-full bg-slate-900 border border-slate-700 rounded-lg px-2.5 py-2 text-xs text-white font-mono"
                 />
               </div>
               <div>
@@ -872,7 +1799,7 @@ function SkiDetailModal({ ski, logs, onClose, onUpdateSki }) {
                   type="text"
                   value={hinInput}
                   onChange={(e) => setHinInput(e.target.value)}
-                  className="w-full bg-slate-900 border border-slate-700 rounded-lg px-3 py-2 text-sm text-white font-mono"
+                  className="w-full bg-slate-900 border border-slate-700 rounded-lg px-2.5 py-2 text-xs text-white font-mono"
                 />
               </div>
             </div>
@@ -929,18 +1856,30 @@ function SkiDetailModal({ ski, logs, onClose, onUpdateSki }) {
           </div>
 
           <div>
-            <label className="block text-xs font-medium text-slate-300 mb-1">
-              Current Engine Hours
-            </label>
+            <div className="flex items-center justify-between mb-1">
+              <label className="block text-xs font-medium text-slate-300">
+                Engine Hours (Prev: {prevHours}h)
+              </label>
+              {!isAdmin && (
+                <span className="text-[11px] text-slate-400">Min: {prevHours}h</span>
+              )}
+            </div>
             <input
               type="number"
               step="0.1"
+              min={!isAdmin ? prevHours : 0}
               inputMode="decimal"
               value={hoursInput}
-              onChange={(e) => setHoursInput(e.target.value)}
+              onChange={(e) => {
+                setHoursInput(e.target.value);
+                setHoursError('');
+              }}
               className="w-full bg-slate-950 border border-slate-700 rounded-xl px-3.5 py-2.5 text-lg font-mono font-bold text-white"
               required
             />
+            {hoursError && (
+              <p className="text-xs text-red-400 mt-1">{hoursError}</p>
+            )}
           </div>
 
           <div>
@@ -958,8 +1897,20 @@ function SkiDetailModal({ ski, logs, onClose, onUpdateSki }) {
 
           <div>
             <label className="block text-xs font-medium text-slate-300 mb-1">
-              Parts Used (Part # / Description)
+              Parts Used (Tap quick-add or type)
             </label>
+            <div className="flex flex-wrap gap-1.5 mb-2">
+              {QUICK_PARTS.map((part) => (
+                <button
+                  key={part}
+                  type="button"
+                  onClick={() => appendQuickPart(part)}
+                  className="text-[11px] bg-slate-800 hover:bg-slate-700 text-amber-300 border border-slate-700 px-2 py-1 rounded-md font-medium"
+                >
+                  + {part}
+                </button>
+              ))}
+            </div>
             <input
               type="text"
               value={partsUsed}
@@ -987,10 +1938,11 @@ function SkiDetailModal({ ski, logs, onClose, onUpdateSki }) {
                 <div key={l.id} className="bg-slate-950 rounded-lg p-2.5 text-xs border border-slate-800">
                   <div className="flex justify-between font-semibold text-slate-200">
                     <span>{l.log_type}</span>
-                    <span className="font-mono">{l.engine_hours}h</span>
+                    <span className="font-mono text-emerald-400">{l.hours_delta || `${l.engine_hours}h`}</span>
                   </div>
                   {l.notes && <div className="text-slate-400 mt-0.5">{l.notes}</div>}
                   {l.parts_used && <div className="text-amber-400 mt-0.5">Parts: {l.parts_used}</div>}
+                  {l.logged_by && <div className="text-[10px] text-slate-500 mt-0.5">By: {l.logged_by}</div>}
                 </div>
               ))}
             </div>
