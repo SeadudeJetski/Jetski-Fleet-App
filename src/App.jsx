@@ -153,7 +153,7 @@ const mergeUsersList = (remoteUsers, localUsers) => {
 };
 
 // Computes next service milestones from the exact last-serviced hours so completing
-// a service at any hour count (e.g., 98h, 104h, 110h) restarts the countdown cleanly to +100h / +200h.
+// a 100h or 200h service at any hour count restarts the countdown cleanly to +100h / +200h.
 const getServiceMetrics = (ski) => {
   const hrs = Number(ski.current_hours) || 0;
   const last100 = Number(ski.last_100hr_service) || 0;
@@ -470,6 +470,71 @@ export default function App() {
     if (cloudConnected && supabase) {
       const { error } = await supabase.from('maintenance_logs').insert(newLog);
       if (error) console.warn('Supabase log insert error:', error.message);
+    }
+  };
+
+  // Admin-only control to reset an individual ski's hours & service counters, and/or erase its log history
+  const handleAdminResetSingleSki = async (ski, { resetHoursToZero = true, eraseHistory = false }) => {
+    if (!currentUser || currentUser.role !== 'admin') {
+      showToast('Admin permission required');
+      return;
+    }
+
+    const updatedSki = {
+      ...ski,
+      current_hours: resetHoursToZero ? 0 : ski.current_hours,
+      last_100hr_service: resetHoursToZero ? 0 : ski.last_100hr_service,
+      last_200hr_service: resetHoursToZero ? 0 : ski.last_200hr_service,
+      status: resetHoursToZero ? 'operational' : ski.status,
+      last_precheck_at: resetHoursToZero ? null : ski.last_precheck_at
+    };
+
+    const updatedFleet = fleet.map((s) => (s.id === ski.id ? updatedSki : s));
+    setFleet(updatedFleet);
+    localStorage.setItem('jetski_fleet_v1', JSON.stringify(updatedFleet));
+
+    if (cloudConnected && supabase) {
+      await supabase.from('jetskis').upsert(updatedSki);
+    }
+
+    let nextLogs = logs;
+    if (eraseHistory) {
+      nextLogs = logs.filter((l) => l.jetski_id !== ski.id);
+      if (cloudConnected && supabase) {
+        await supabase.from('maintenance_logs').delete().eq('jetski_id', ski.id);
+      }
+    }
+
+    if (resetHoursToZero && !eraseHistory) {
+      const resetLog = {
+        id: typeof crypto !== 'undefined' && crypto.randomUUID ? crypto.randomUUID() : String(Date.now()),
+        created_at: new Date().toISOString(),
+        logged_by: currentUser.display_name,
+        jetski_id: updatedSki.id,
+        hin: updatedSki.hin,
+        rego: updatedSki.rego,
+        log_type: 'Ski Reset',
+        engine_hours: 0,
+        hours_delta: `${ski.current_hours}h → 0h (Reset)`,
+        notes: 'Admin reset ski hours & service counters to 0h',
+        parts_used: ''
+      };
+      nextLogs = [resetLog, ...nextLogs];
+      if (cloudConnected && supabase) {
+        await supabase.from('maintenance_logs').insert(resetLog);
+      }
+    }
+
+    setLogs(nextLogs);
+    localStorage.setItem('jetski_logs_v1', JSON.stringify(nextLogs));
+    setSelectedSki(updatedSki);
+
+    if (resetHoursToZero && eraseHistory) {
+      showToast(`${updatedSki.id} reset to 0h & history erased`);
+    } else if (eraseHistory) {
+      showToast(`Erased all history for ${updatedSki.id}`);
+    } else {
+      showToast(`Reset ${updatedSki.id} to 0h`);
     }
   };
 
@@ -1345,6 +1410,7 @@ export default function App() {
 
         {activeTab === 'admin' && isAdmin && (
           <AdminPanel
+            fleet={fleet}
             users={users}
             setUsers={setUsers}
             currentUser={currentUser}
@@ -1362,6 +1428,7 @@ export default function App() {
             }}
             cloudConnected={cloudConnected}
             onResetAllHours={handleResetAllHours}
+            onAdminResetSingleSki={handleAdminResetSingleSki}
             showToast={showToast}
           />
         )}
@@ -1379,6 +1446,7 @@ export default function App() {
           onClose={() => setSelectedSki(null)}
           onExportCSV={() => exportSingleSkiCSV(selectedSki)}
           onExportPDF={() => exportSingleSkiPDF(selectedSki)}
+          onAdminResetSki={(options) => handleAdminResetSingleSki(selectedSki, options)}
           onUpdateSki={async (updated, oldId, logEntry, closeAfter = false) => {
             const updatedFleet = fleet.map((s) => (s.id === oldId ? updated : s));
             setFleet(updatedFleet);
@@ -1673,12 +1741,14 @@ function currentUserLoginTick(users) {
 }
 
 function AdminPanel({
+  fleet,
   users,
   setUsers,
   currentUser,
   onUpdateCurrentUser,
   cloudConnected,
   onResetAllHours,
+  onAdminResetSingleSki,
   showToast
 }) {
   const [newUsername, setNewUsername] = useState('');
@@ -1688,6 +1758,9 @@ function AdminPanel({
   const [newRole, setNewRole] = useState('user');
   const [confirmReset, setConfirmReset] = useState(false);
 
+  const [adminTargetSkiId, setAdminTargetSkiId] = useState(() => fleet[0]?.id || 'SKI-01');
+  const [confirmSkiAction, setConfirmSkiAction] = useState(null); // 'reset_zero' | 'erase_history' | 'reset_and_erase'
+
   const [editingUserId, setEditingUserId] = useState(null);
   const [editPasscode, setEditPasscode] = useState('');
   const [showEditPasscode, setShowEditPasscode] = useState(true);
@@ -1695,6 +1768,11 @@ function AdminPanel({
 
   const [passkeyMap, setPasskeyMap] = useState(() => getPasskeyMap());
   const webAuthnSupported = isWebAuthnAvailable();
+
+  const selectedAdminSki = useMemo(
+    () => fleet.find((s) => s.id === adminTargetSkiId) || fleet[0],
+    [fleet, adminTargetSkiId]
+  );
 
   const startEditUser = (u) => {
     setEditingUserId(u.id);
@@ -1852,7 +1930,7 @@ function AdminPanel({
         <p className="text-xs text-slate-400 mt-1">
           <strong>Staff (User):</strong> Hours can only go up; cannot edit HIN, Rego, or Ski #. Full access to Pre-Checks, Logs, Breakdowns & Parts.
           <br />
-          <strong>Admin:</strong> Full access to edit HIN, Rego, Ski #, reduce/reset hours, change passcodes, and manage logins.
+          <strong>Admin:</strong> Full access to edit HIN, Rego, Ski #, reduce/reset hours, erase individual ski history, change passcodes, and manage logins.
         </p>
 
         <div className="space-y-2.5 mt-4">
@@ -2031,6 +2109,93 @@ function AdminPanel({
         </form>
       </div>
 
+      {/* Individual Ski Reset & History Eraser */}
+      <div className="bg-slate-900 border border-amber-500/40 rounded-2xl p-4">
+        <h3 className="text-base font-bold text-white flex items-center gap-2">
+          <Wrench className="w-5 h-5 text-amber-400" />
+          Individual Ski Reset &amp; History Control
+        </h3>
+        <p className="text-xs text-slate-400 mt-1">
+          Select a single ski to reset its hours/service counters to <strong>0h</strong>, erase its logged history, or both.
+        </p>
+
+        <div className="mt-3">
+          <label className="block text-xs font-semibold text-slate-300 mb-1.5">Select JetSki</label>
+          <select
+            value={adminTargetSkiId}
+            onChange={(e) => {
+              setAdminTargetSkiId(e.target.value);
+              setConfirmSkiAction(null);
+            }}
+            className="w-full bg-slate-950 border border-slate-700 rounded-xl px-3.5 py-2.5 text-sm font-mono text-white"
+          >
+            {fleet.map((s) => (
+              <option key={s.id} value={s.id}>
+                {s.id} • {s.rego} • {s.current_hours}h • {s.hin}
+              </option>
+            ))}
+          </select>
+        </div>
+
+        {selectedAdminSki && (
+          <div className="mt-3 flex flex-wrap gap-2">
+            <button
+              type="button"
+              onClick={() => setConfirmSkiAction('reset_zero')}
+              className="bg-slate-800 hover:bg-slate-700 border border-amber-500/40 text-amber-300 font-bold text-xs px-3.5 py-2.5 rounded-xl"
+            >
+              Reset {selectedAdminSki.id} to 0h
+            </button>
+            <button
+              type="button"
+              onClick={() => setConfirmSkiAction('erase_history')}
+              className="bg-slate-800 hover:bg-slate-700 border border-red-500/40 text-red-300 font-bold text-xs px-3.5 py-2.5 rounded-xl"
+            >
+              Erase {selectedAdminSki.id} History
+            </button>
+            <button
+              type="button"
+              onClick={() => setConfirmSkiAction('reset_and_erase')}
+              className="bg-red-950 hover:bg-red-900 border border-red-600 text-red-200 font-bold text-xs px-3.5 py-2.5 rounded-xl"
+            >
+              Reset 0h + Erase History
+            </button>
+          </div>
+        )}
+
+        {confirmSkiAction && selectedAdminSki && (
+          <div className="mt-3 p-3 rounded-xl bg-red-950/50 border border-red-700/70 flex flex-wrap items-center justify-between gap-2">
+            <span className="text-xs text-red-200 font-semibold">
+              {confirmSkiAction === 'reset_zero' && `Reset ${selectedAdminSki.id} hours & service milestones to 0h?`}
+              {confirmSkiAction === 'erase_history' && `Permanently erase all log history for ${selectedAdminSki.id}?`}
+              {confirmSkiAction === 'reset_and_erase' && `Reset ${selectedAdminSki.id} to 0h AND erase all its history?`}
+            </span>
+            <div className="flex items-center gap-2">
+              <button
+                type="button"
+                onClick={async () => {
+                  await onAdminResetSingleSki(selectedAdminSki, {
+                    resetHoursToZero: confirmSkiAction === 'reset_zero' || confirmSkiAction === 'reset_and_erase',
+                    eraseHistory: confirmSkiAction === 'erase_history' || confirmSkiAction === 'reset_and_erase'
+                  });
+                  setConfirmSkiAction(null);
+                }}
+                className="bg-red-600 hover:bg-red-500 text-white font-bold text-xs px-3.5 py-2 rounded-lg"
+              >
+                Confirm
+              </button>
+              <button
+                type="button"
+                onClick={() => setConfirmSkiAction(null)}
+                className="bg-slate-800 text-slate-300 font-semibold text-xs px-3 py-2 rounded-lg"
+              >
+                Cancel
+              </button>
+            </div>
+          </div>
+        )}
+      </div>
+
       <div className="bg-slate-900 border border-red-900/50 rounded-2xl p-4">
         <h3 className="text-base font-bold text-white flex items-center gap-2">
           <RotateCcw className="w-5 h-5 text-red-400" />
@@ -2071,7 +2236,16 @@ function AdminPanel({
   );
 }
 
-function SkiDetailModal({ ski, isAdmin, logs, onClose, onExportCSV, onExportPDF, onUpdateSki }) {
+function SkiDetailModal({
+  ski,
+  isAdmin,
+  logs,
+  onClose,
+  onExportCSV,
+  onExportPDF,
+  onAdminResetSki,
+  onUpdateSki
+}) {
   const prevHours = Number(ski.current_hours) || 0;
   const [hoursInput, setHoursInput] = useState(String(ski.current_hours));
   const [unitIdInput, setUnitIdInput] = useState(ski.id);
@@ -2084,6 +2258,7 @@ function SkiDetailModal({ ski, isAdmin, logs, onClose, onExportCSV, onExportPDF,
   const [notes, setNotes] = useState('');
   const [partsUsed, setPartsUsed] = useState('');
   const [saving, setSaving] = useState(false);
+  const [skiConfirmMode, setSkiConfirmMode] = useState(null); // 'reset_zero' | 'erase_history' | 'reset_and_erase'
 
   useEffect(() => {
     setHoursInput(String(ski.current_hours));
@@ -2091,6 +2266,7 @@ function SkiDetailModal({ ski, isAdmin, logs, onClose, onExportCSV, onExportPDF,
     setHinInput(ski.hin);
     setRegoInput(ski.rego);
     setHoursError('');
+    setSkiConfirmMode(null);
   }, [ski]);
 
   const metrics = getServiceMetrics(ski);
@@ -2105,6 +2281,7 @@ function SkiDetailModal({ ski, isAdmin, logs, onClose, onExportCSV, onExportPDF,
     });
   };
 
+  // Completes 100h or 200h service at current/entered hours so the countdown restarts cleanly
   const applyServiceComplete = async (intervalType = '100hr') => {
     const parsedHours = Number(hoursInput);
     if (isNaN(parsedHours) || parsedHours < 0) {
@@ -2126,6 +2303,7 @@ function SkiDetailModal({ ski, isAdmin, logs, onClose, onExportCSV, onExportPDF,
       const numMatch = finalId.match(/(\d+)/);
       const updatedUnitNum = numMatch ? Number(numMatch[1]) : ski.unit_number;
 
+      const is200 = intervalType === '200hr';
       const updated = {
         ...ski,
         id: finalId,
@@ -2134,20 +2312,23 @@ function SkiDetailModal({ ski, isAdmin, logs, onClose, onExportCSV, onExportPDF,
         rego: finalRego,
         current_hours: parsedHours,
         last_100hr_service: parsedHours,
-        last_200hr_service: intervalType === '200hr' ? parsedHours : ski.last_200hr_service
+        last_200hr_service: is200 ? parsedHours : ski.last_200hr_service
       };
 
-      const nextDue = parsedHours + (intervalType === '200hr' ? 200 : 100);
+      const next100 = parsedHours + 100;
+      const next200 = (Number(updated.last_200hr_service) || 0) + 200;
       const logEntry = {
         jetski_id: updated.id,
         hin: updated.hin,
         rego: updated.rego,
         engine_hours: parsedHours,
         hours_delta: deltaText,
-        log_type: intervalType === '200hr' ? '200hr Service Complete' : '100hr Service Complete',
+        log_type: is200 ? '200hr Service Complete' : '100hr Service Complete',
         notes:
           notes.trim() ||
-          `Service completed @ ${parsedHours}h (${deltaText}) — Countdown restarted to ${nextDue}h`,
+          (is200
+            ? `200hr Service completed @ ${parsedHours}h (${deltaText}) — 100h due @ ${next100}h & 200h due @ ${next200}h`
+            : `100hr Service completed @ ${parsedHours}h (${deltaText}) — Countdown restarted to ${next100}h`),
         parts_used: partsUsed.trim()
       };
 
@@ -2161,8 +2342,12 @@ function SkiDetailModal({ ski, isAdmin, logs, onClose, onExportCSV, onExportPDF,
 
   const handleSave = async (e) => {
     e.preventDefault();
-    if (actionType === 'service_complete') {
+    if (actionType === '100hr') {
       await applyServiceComplete('100hr');
+      return;
+    }
+    if (actionType === '200hr') {
+      await applyServiceComplete('200hr');
       return;
     }
 
@@ -2218,20 +2403,7 @@ function SkiDetailModal({ ski, isAdmin, logs, onClose, onExportCSV, onExportPDF,
         parts_used: partsUsed
       };
 
-      if (actionType === '100hr') {
-        updated.last_100hr_service = parsedHours;
-        logEntry.log_type = '100hr Service Complete';
-        logEntry.notes =
-          notes ||
-          `Completed 100hr service @ ${parsedHours}h (${deltaText}) — Next due @ ${parsedHours + 100}h`;
-      } else if (actionType === '200hr') {
-        updated.last_100hr_service = parsedHours;
-        updated.last_200hr_service = parsedHours;
-        logEntry.log_type = '200hr Service Complete';
-        logEntry.notes =
-          notes ||
-          `Completed 200hr service @ ${parsedHours}h (${deltaText}) — Next due @ ${parsedHours + 200}h`;
-      } else if (actionType === 'breakdown') {
+      if (actionType === 'breakdown') {
         updated.status = ski.status === 'breakdown' ? 'operational' : 'breakdown';
         logEntry.log_type = updated.status === 'breakdown' ? 'Breakdown' : 'Breakdown Resolved';
         logEntry.notes =
@@ -2244,8 +2416,7 @@ function SkiDetailModal({ ski, isAdmin, logs, onClose, onExportCSV, onExportPDF,
         logEntry.notes = notes || `Hours updated: ${deltaText}`;
       }
 
-      const shouldClose = actionType === '100hr' || actionType === '200hr';
-      await onUpdateSki(updated, ski.id, logEntry, shouldClose);
+      await onUpdateSki(updated, ski.id, logEntry, false);
       setNotes('');
       setPartsUsed('');
     } finally {
@@ -2353,27 +2524,33 @@ function SkiDetailModal({ ski, isAdmin, logs, onClose, onExportCSV, onExportPDF,
           </div>
         </div>
 
-        {/* Dedicated one-tap Service Complete action that clears alert colour & restarts 100h countdown */}
-        <div className="mb-4 bg-emerald-950/40 border border-emerald-500/40 rounded-2xl p-3.5">
-          <div className="flex items-center justify-between gap-2 flex-wrap">
-            <div>
-              <div className="text-xs font-extrabold uppercase tracking-wide text-emerald-300 flex items-center gap-1.5">
-                <CheckCircle2 className="w-4 h-4 text-emerald-400" />
-                Service Complete — Reset Countdown
-              </div>
-              <p className="text-[11px] text-slate-300 mt-0.5">
-                Clears overdue / warning colour &amp; starts a fresh <strong>100h</strong> countdown from{' '}
-                <strong className="font-mono text-white">{safePreviewHours}h</strong> (next due @{' '}
-                <strong className="font-mono text-emerald-300">{safePreviewHours + 100}h</strong>).
-              </p>
+        {/* One-tap Service Complete buttons for both 100hr and 200hr intervals */}
+        <div className="mb-4 bg-emerald-950/40 border border-emerald-500/40 rounded-2xl p-3.5 space-y-2.5">
+          <div>
+            <div className="text-xs font-extrabold uppercase tracking-wide text-emerald-300 flex items-center gap-1.5">
+              <CheckCircle2 className="w-4 h-4 text-emerald-400" />
+              Service Complete — Reset Countdown
             </div>
+            <p className="text-[11px] text-slate-300 mt-0.5">
+              Clears alert colour &amp; restarts countdown from <strong className="font-mono text-white">{safePreviewHours}h</strong>.
+            </p>
+          </div>
+          <div className="grid grid-cols-2 gap-2">
             <button
               type="button"
               disabled={saving}
               onClick={() => applyServiceComplete('100hr')}
-              className="w-full sm:w-auto bg-emerald-500 hover:bg-emerald-400 active:scale-[0.99] text-slate-950 font-extrabold text-xs px-4 py-2.5 rounded-xl shadow-md transition disabled:opacity-50"
+              className="bg-emerald-500 hover:bg-emerald-400 active:scale-[0.99] text-slate-950 font-extrabold text-xs px-3 py-2.5 rounded-xl shadow-md transition disabled:opacity-50"
             >
-              {saving ? 'Saving...' : 'Service Complete'}
+              {saving ? 'Saving...' : `100hr Complete (Next @ ${safePreviewHours + 100}h)`}
+            </button>
+            <button
+              type="button"
+              disabled={saving}
+              onClick={() => applyServiceComplete('200hr')}
+              className="bg-teal-400 hover:bg-teal-300 active:scale-[0.99] text-slate-950 font-extrabold text-xs px-3 py-2.5 rounded-xl shadow-md transition disabled:opacity-50"
+            >
+              {saving ? 'Saving...' : `200hr Complete (Next @ ${safePreviewHours + 200}h)`}
             </button>
           </div>
         </div>
@@ -2434,18 +2611,18 @@ function SkiDetailModal({ ski, isAdmin, logs, onClose, onExportCSV, onExportPDF,
                     : 'bg-slate-800 text-slate-300 border-slate-700'
                 }`}
               >
-                Service Complete (100h)
+                100hr Service Complete
               </button>
               <button
                 type="button"
                 onClick={() => setActionType('200hr')}
                 className={`py-2 px-3 rounded-lg text-xs font-semibold border ${
                   actionType === '200hr'
-                    ? 'bg-emerald-500 text-slate-950 border-emerald-400'
+                    ? 'bg-teal-400 text-slate-950 border-teal-300'
                     : 'bg-slate-800 text-slate-300 border-slate-700'
                 }`}
               >
-                Log 200hr Service
+                200hr Service Complete
               </button>
               <button
                 type="button"
@@ -2534,6 +2711,70 @@ function SkiDetailModal({ ski, isAdmin, logs, onClose, onExportCSV, onExportPDF,
             {saving ? 'Saving...' : 'Save Record'}
           </button>
         </form>
+
+        {/* Admin controls directly on this ski for resetting hours or erasing history */}
+        {isAdmin && (
+          <div className="mt-5 pt-4 border-t border-red-900/50">
+            <div className="text-[11px] font-extrabold uppercase tracking-wider text-red-300 mb-2">
+              Admin Ski Reset &amp; History Controls
+            </div>
+            <div className="flex flex-wrap gap-2">
+              <button
+                type="button"
+                onClick={() => setSkiConfirmMode('reset_zero')}
+                className="bg-slate-800 hover:bg-slate-700 border border-amber-500/40 text-amber-300 font-bold text-xs px-3 py-2 rounded-lg"
+              >
+                Reset Ski to 0h
+              </button>
+              <button
+                type="button"
+                onClick={() => setSkiConfirmMode('erase_history')}
+                className="bg-slate-800 hover:bg-slate-700 border border-red-500/40 text-red-300 font-bold text-xs px-3 py-2 rounded-lg"
+              >
+                Erase Ski History
+              </button>
+              <button
+                type="button"
+                onClick={() => setSkiConfirmMode('reset_and_erase')}
+                className="bg-red-950 hover:bg-red-900 border border-red-600 text-red-200 font-bold text-xs px-3 py-2 rounded-lg"
+              >
+                Reset 0h + Erase History
+              </button>
+            </div>
+
+            {skiConfirmMode && (
+              <div className="mt-2.5 p-3 rounded-xl bg-red-950/60 border border-red-700 flex flex-wrap items-center justify-between gap-2">
+                <span className="text-xs text-red-200 font-semibold">
+                  {skiConfirmMode === 'reset_zero' && `Reset ${ski.id} hours & service milestones to 0h?`}
+                  {skiConfirmMode === 'erase_history' && `Permanently erase all history logs for ${ski.id}?`}
+                  {skiConfirmMode === 'reset_and_erase' && `Reset ${ski.id} to 0h AND erase all history logs?`}
+                </span>
+                <div className="flex items-center gap-2">
+                  <button
+                    type="button"
+                    onClick={async () => {
+                      await onAdminResetSki({
+                        resetHoursToZero: skiConfirmMode === 'reset_zero' || skiConfirmMode === 'reset_and_erase',
+                        eraseHistory: skiConfirmMode === 'erase_history' || skiConfirmMode === 'reset_and_erase'
+                      });
+                      setSkiConfirmMode(null);
+                    }}
+                    className="bg-red-600 hover:bg-red-500 text-white font-bold text-xs px-3 py-1.5 rounded-lg"
+                  >
+                    Confirm
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setSkiConfirmMode(null)}
+                    className="bg-slate-800 text-slate-300 font-semibold text-xs px-3 py-1.5 rounded-lg"
+                  >
+                    Cancel
+                  </button>
+                </div>
+              </div>
+            )}
+          </div>
+        )}
 
         {logs.length > 0 && (
           <div className="mt-5 pt-4 border-t border-slate-800">
