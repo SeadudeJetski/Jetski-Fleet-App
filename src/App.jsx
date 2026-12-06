@@ -1,4 +1,4 @@
-import React, { useState, useEffect, useMemo } from 'react';
+import React, { useState, useEffect, useMemo, useCallback } from 'react';
 import {
   CheckCircle2,
   ClipboardCheck,
@@ -21,7 +21,12 @@ import {
   Plus,
   Trash2,
   FileText,
-  FileSpreadsheet
+  FileSpreadsheet,
+  KeyRound,
+  ScanFace,
+  Eye,
+  EyeOff,
+  RefreshCw
 } from 'lucide-react';
 import { supabase, isSupabaseConfigured } from './supabaseClient';
 
@@ -30,9 +35,12 @@ const BRAND_MARK = 'SEADUDE™';
 const COPYRIGHT_NOTICE = `© ${new Date().getFullYear()} Seadude JetSki Service PTY LTD • ${BRAND_MARK} is a trade mark of Seadude JetSki Service PTY LTD. All rights reserved.`;
 
 const SESSION_KEY = 'jetski_fleet_session_v1';
+const PASSKEY_MAP_KEY = 'jetski_faceid_passkeys_v1';
 const SEVEN_DAYS_MS = 7 * 24 * 60 * 60 * 1000;
 
 const DEFAULT_USERS = [
+  { id: 'u-seadude', username: 'seadude', display_name: 'Seadude', passcode: '301856', role: 'admin' },
+  { id: 'u-wjt', username: 'wjt', display_name: 'Boss', passcode: '123456', role: 'user' },
   { id: 'u-admin', username: 'admin', display_name: 'Admin', passcode: '1234', role: 'admin' },
   { id: 'u-staff', username: 'staff', display_name: 'Ramp Crew', passcode: '0000', role: 'user' }
 ];
@@ -45,6 +53,58 @@ const QUICK_PARTS = [
   'Carbon Seal',
   'Jet Pump Grease'
 ];
+
+const isWebAuthnAvailable = () => {
+  return (
+    typeof window !== 'undefined' &&
+    typeof window.PublicKeyCredential !== 'undefined' &&
+    typeof navigator !== 'undefined' &&
+    !!navigator.credentials
+  );
+};
+
+const randomChallenge = () => {
+  const arr = new Uint8Array(32);
+  if (typeof crypto !== 'undefined' && crypto.getRandomValues) {
+    crypto.getRandomValues(arr);
+  } else {
+    for (let i = 0; i < 32; i++) arr[i] = Math.floor(Math.random() * 256);
+  }
+  return arr;
+};
+
+const bufferToBase64Url = (buf) => {
+  const bytes = new Uint8Array(buf);
+  let bin = '';
+  for (let i = 0; i < bytes.byteLength; i++) {
+    bin += String.fromCharCode(bytes[i]);
+  }
+  return btoa(bin).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
+};
+
+const base64UrlToBuffer = (b64url) => {
+  const b64 = b64url.replace(/-/g, '+').replace(/_/g, '/');
+  const padLen = (4 - (b64.length % 4)) % 4;
+  const padded = b64 + '='.repeat(padLen);
+  const bin = atob(padded);
+  const bytes = new Uint8Array(bin.length);
+  for (let i = 0; i < bin.length; i++) {
+    bytes[i] = bin.charCodeAt(i);
+  }
+  return bytes.buffer;
+};
+
+const getPasskeyMap = () => {
+  try {
+    return JSON.parse(localStorage.getItem(PASSKEY_MAP_KEY) || '{}');
+  } catch {
+    return {};
+  }
+};
+
+const savePasskeyMap = (map) => {
+  localStorage.setItem(PASSKEY_MAP_KEY, JSON.stringify(map));
+};
 
 const generateInitialFleet = () => {
   const models = ['Sea-Doo GTI 130', 'Sea-Doo GTI SE 130', 'Sea-Doo GTX Pro 130'];
@@ -72,6 +132,24 @@ const generateInitialFleet = () => {
     });
   }
   return fleet;
+};
+
+const mergeUsersList = (remoteUsers, localUsers) => {
+  const byUsername = new Map();
+  for (const u of DEFAULT_USERS) {
+    byUsername.set(u.username.toLowerCase(), u);
+  }
+  for (const u of localUsers || []) {
+    if (u?.username) {
+      byUsername.set(u.username.toLowerCase(), u);
+    }
+  }
+  for (const u of remoteUsers || []) {
+    if (u?.username) {
+      byUsername.set(u.username.toLowerCase(), u);
+    }
+  }
+  return Array.from(byUsername.values());
 };
 
 const getServiceMetrics = (ski) => {
@@ -141,6 +219,7 @@ export default function App() {
   const [currentUser, setCurrentUser] = useState(null);
   const [loading, setLoading] = useState(true);
   const [cloudConnected, setCloudConnected] = useState(false);
+  const [syncing, setSyncing] = useState(false);
 
   const [activeTab, setActiveTab] = useState('fleet');
   const [filterTier, setFilterTier] = useState('all');
@@ -154,10 +233,10 @@ export default function App() {
 
   const [logFilter, setLogFilter] = useState('all');
 
-  const showToast = (msg) => {
+  const showToast = useCallback((msg) => {
     setToast(msg);
     setTimeout(() => setToast(null), 3200);
-  };
+  }, []);
 
   useEffect(() => {
     const checkSession = () => {
@@ -181,84 +260,142 @@ export default function App() {
     return () => clearInterval(interval);
   }, []);
 
-  useEffect(() => {
-    let active = true;
+  const fetchLiveCloudState = useCallback(async (isManual = false) => {
+    const savedFleet = localStorage.getItem('jetski_fleet_v1');
+    const savedLogs = localStorage.getItem('jetski_logs_v1');
+    const savedUsers = localStorage.getItem('jetski_users_v1');
 
-    const loadData = async () => {
-      setLoading(true);
-      const savedFleet = localStorage.getItem('jetski_fleet_v1');
-      const savedLogs = localStorage.getItem('jetski_logs_v1');
-      const savedUsers = localStorage.getItem('jetski_users_v1');
+    const fallbackFleet = savedFleet ? JSON.parse(savedFleet) : generateInitialFleet();
+    const fallbackLogs = savedLogs ? JSON.parse(savedLogs) : [];
+    const fallbackUsers = savedUsers ? mergeUsersList(JSON.parse(savedUsers), DEFAULT_USERS) : DEFAULT_USERS;
 
-      const fallbackFleet = savedFleet ? JSON.parse(savedFleet) : generateInitialFleet();
-      const fallbackLogs = savedLogs ? JSON.parse(savedLogs) : [];
-      const fallbackUsers = savedUsers ? JSON.parse(savedUsers) : DEFAULT_USERS;
-
-      if (isSupabaseConfigured && supabase) {
-        try {
-          const { data: skiData, error: skiErr } = await supabase
-            .from('jetskis')
-            .select('*')
-            .order('unit_number', { ascending: true });
-
-          if (!active) return;
-
-          if (!skiErr) {
-            setCloudConnected(true);
-            if (skiData && skiData.length > 0) {
-              setFleet(skiData);
-              localStorage.setItem('jetski_fleet_v1', JSON.stringify(skiData));
-            } else {
-              setFleet(fallbackFleet);
-              localStorage.setItem('jetski_fleet_v1', JSON.stringify(fallbackFleet));
-              await supabase.from('jetskis').upsert(fallbackFleet);
-            }
-
-            const { data: logData } = await supabase
-              .from('maintenance_logs')
-              .select('*')
-              .order('created_at', { ascending: false })
-              .limit(500);
-            if (active && logData) {
-              setLogs(logData);
-              localStorage.setItem('jetski_logs_v1', JSON.stringify(logData));
-            }
-
-            const { data: userData, error: userErr } = await supabase
-              .from('fleet_users')
-              .select('*')
-              .order('created_at', { ascending: true });
-
-            if (active && !userErr && userData && userData.length > 0) {
-              setUsers(userData);
-              localStorage.setItem('jetski_users_v1', JSON.stringify(userData));
-            } else {
-              setUsers(fallbackUsers);
-            }
-
-            setLoading(false);
-            return;
-          }
-        } catch (err) {
-          console.warn('Supabase load fallback:', err);
-        }
-      }
-
-      if (!active) return;
+    if (!isSupabaseConfigured || !supabase) {
       setCloudConnected(false);
       setFleet(fallbackFleet);
       if (!savedFleet) localStorage.setItem('jetski_fleet_v1', JSON.stringify(fallbackFleet));
       setLogs(fallbackLogs);
       setUsers(fallbackUsers);
       if (!savedUsers) localStorage.setItem('jetski_users_v1', JSON.stringify(fallbackUsers));
-      setLoading(false);
-    };
+      return;
+    }
 
-    loadData();
+    if (isManual) setSyncing(true);
+    try {
+      const { data: skiData, error: skiErr } = await supabase
+        .from('jetskis')
+        .select('*')
+        .order('unit_number', { ascending: true });
+
+      if (skiErr) {
+        setCloudConnected(false);
+        setFleet(fallbackFleet);
+        setLogs(fallbackLogs);
+        setUsers(fallbackUsers);
+        if (isManual) showToast('Using offline cache — check Supabase table setup');
+        return;
+      }
+
+      setCloudConnected(true);
+      if (skiData && skiData.length > 0) {
+        setFleet(skiData);
+        localStorage.setItem('jetski_fleet_v1', JSON.stringify(skiData));
+      } else {
+        setFleet(fallbackFleet);
+        localStorage.setItem('jetski_fleet_v1', JSON.stringify(fallbackFleet));
+        await supabase.from('jetskis').upsert(fallbackFleet);
+      }
+
+      const { data: logData } = await supabase
+        .from('maintenance_logs')
+        .select('*')
+        .order('created_at', { ascending: false })
+        .limit(500);
+      if (logData) {
+        setLogs(logData);
+        localStorage.setItem('jetski_logs_v1', JSON.stringify(logData));
+      }
+
+      const { data: userData, error: userErr } = await supabase
+        .from('fleet_users')
+        .select('*')
+        .order('created_at', { ascending: true });
+
+      if (!userErr) {
+        const merged = mergeUsersList(userData || [], fallbackUsers);
+        setUsers(merged);
+        localStorage.setItem('jetski_users_v1', JSON.stringify(merged));
+
+        // Seed Seadude & WJT accounts into Supabase if missing
+        const existingUsernames = new Set((userData || []).map((u) => u.username?.toLowerCase()));
+        const missingDefaults = DEFAULT_USERS.filter(
+          (u) => !existingUsernames.has(u.username.toLowerCase())
+        );
+        if (missingDefaults.length > 0) {
+          await supabase.from('fleet_users').upsert(missingDefaults, { onConflict: 'username' });
+        }
+      } else {
+        setUsers(fallbackUsers);
+      }
+
+      if (isManual) showToast('Synced live with cloud');
+    } catch (err) {
+      console.warn('Supabase sync error:', err);
+      setCloudConnected(false);
+      setFleet(fallbackFleet);
+      setLogs(fallbackLogs);
+      setUsers(fallbackUsers);
+    } finally {
+      if (isManual) setSyncing(false);
+    }
+  }, [showToast]);
+
+  useEffect(() => {
+    let active = true;
+    const init = async () => {
+      setLoading(true);
+      await fetchLiveCloudState(false);
+      if (active) setLoading(false);
+    };
+    init();
     return () => {
       active = false;
     };
-  }, []);
+  }, [fetchLiveCloudState]);
+
+  // Real-time subscription + periodic refresh so all logged-in devices stay live
+  useEffect(() => {
+    if (!cloudConnected || !supabase) return;
+
+    const channel = supabase
+      .channel('seadude-fleet-live')
+      .on('postgres_changes', { event: '*', schema: 'public', table: 'jetskis' }, () => {
+        fetchLiveCloudState(false);
+      })
+      .on('postgres_changes', { event: '*', schema: 'public', table: 'maintenance_logs' }, () => {
+        fetchLiveCloudState(false);
+      })
+      .on('postgres_changes', { event: '*', schema: 'public', table: 'fleet_users' }, () => {
+        fetchLiveCloudState(false);
+      })
+      .subscribe();
+
+    const pollInterval = setInterval(() => {
+      fetchLiveCloudState(false);
+    }, 15000);
+
+    const handleVisibility = () => {
+      if (document.visibilityState === 'visible') {
+        fetchLiveCloudState(false);
+      }
+    };
+    document.addEventListener('visibilitychange', handleVisibility);
+
+    return () => {
+      supabase.removeChannel(channel);
+      clearInterval(pollInterval);
+      document.removeEventListener('visibilitychange', handleVisibility);
+    };
+  }, [cloudConnected, fetchLiveCloudState]);
 
   const handleLogin = (userObj) => {
     const session = {
@@ -269,6 +406,7 @@ export default function App() {
     localStorage.setItem(SESSION_KEY, JSON.stringify(session));
     setCurrentUser(userObj);
     setActiveTab('fleet');
+    fetchLiveCloudState(false);
   };
 
   const handleLogout = () => {
@@ -764,7 +902,14 @@ export default function App() {
   }
 
   if (!currentUser) {
-    return <LoginScreen users={users} onLogin={handleLogin} cloudConnected={cloudConnected} />;
+    return (
+      <LoginScreen
+        users={users}
+        onLogin={handleLogin}
+        cloudConnected={cloudConnected}
+        showToast={showToast}
+      />
+    );
   }
 
   const precheckList = fleet.filter((ski) => {
@@ -787,7 +932,7 @@ export default function App() {
               <span className="flex items-center gap-1">
                 {cloudConnected ? (
                   <>
-                    <Cloud className="w-3 h-3 text-emerald-400" /> Cloud Sync
+                    <Cloud className="w-3 h-3 text-emerald-400" /> Live Sync
                   </>
                 ) : (
                   <>
@@ -803,7 +948,15 @@ export default function App() {
             </div>
           </div>
 
-          <div className="flex items-center gap-2 shrink-0">
+          <div className="flex items-center gap-1.5 shrink-0">
+            <button
+              onClick={() => fetchLiveCloudState(true)}
+              className="flex items-center gap-1 bg-slate-800 hover:bg-slate-700 active:scale-95 text-slate-200 text-xs font-medium px-2.5 py-2 rounded-lg border border-slate-700 transition"
+              title="Refresh Live Data"
+            >
+              <RefreshCw className={`w-4 h-4 ${syncing ? 'animate-spin text-amber-400' : ''}`} />
+              <span className="hidden sm:inline">Sync</span>
+            </button>
             <button
               onClick={exportFleetCSV}
               className="flex items-center gap-1.5 bg-slate-800 hover:bg-slate-700 active:scale-95 text-slate-200 text-xs font-medium px-2.5 py-2 rounded-lg border border-slate-700 transition"
@@ -1190,13 +1343,25 @@ export default function App() {
           <AdminPanel
             users={users}
             setUsers={setUsers}
+            currentUser={currentUser}
+            onUpdateCurrentUser={(nextUser) => {
+              setCurrentUser(nextUser);
+              try {
+                const raw = localStorage.getItem(SESSION_KEY);
+                if (raw) {
+                  const parsed = JSON.parse(raw);
+                  localStorage.setItem(SESSION_KEY, JSON.stringify({ ...parsed, user: nextUser }));
+                }
+              } catch {
+                // ignore
+              }
+            }}
             cloudConnected={cloudConnected}
             onResetAllHours={handleResetAllHours}
             showToast={showToast}
           />
         )}
 
-        {/* Copyright & Trade Mark Footer */}
         <footer className="mt-8 mb-4 pt-4 border-t border-slate-800/80 text-center text-[11px] text-slate-500">
           {COPYRIGHT_NOTICE}
         </footer>
@@ -1278,10 +1443,19 @@ export default function App() {
   );
 }
 
-function LoginScreen({ users, onLogin, cloudConnected }) {
+function LoginScreen({ users, onLogin, cloudConnected, showToast }) {
   const [username, setUsername] = useState('');
   const [passcode, setPasscode] = useState('');
+  const [showPasscode, setShowPasscode] = useState(false);
   const [error, setError] = useState('');
+  const [biometricBusy, setBiometricBusy] = useState(false);
+
+  const passkeys = useMemo(() => getPasskeyMap(), [currentUserLoginTick(users)]);
+  const enrolledUsers = useMemo(
+    () => users.filter((u) => !!passkeys[u.username.toLowerCase()]),
+    [users, passkeys]
+  );
+  const webAuthnSupported = isWebAuthnAvailable();
 
   const handleSubmit = (e) => {
     e.preventDefault();
@@ -1301,6 +1475,72 @@ function LoginScreen({ users, onLogin, cloudConnected }) {
     onLogin(matched);
   };
 
+  const handleFaceIdSignIn = async () => {
+    setError('');
+    if (!webAuthnSupported) {
+      setError('Face ID / Passkeys require a secure HTTPS connection on a supported device.');
+      return;
+    }
+
+    const cleanTarget = username.trim().toLowerCase();
+    const candidateEntries = cleanTarget
+      ? Object.entries(passkeys).filter(([u]) => u === cleanTarget)
+      : Object.entries(passkeys);
+
+    if (candidateEntries.length === 0) {
+      setError(
+        'No Face ID passkey enrolled on this device yet. Sign in with your username & passcode, open Admin, and tap "Enable Face ID".'
+      );
+      return;
+    }
+
+    setBiometricBusy(true);
+    try {
+      const allowCredentials = candidateEntries.map(([, rec]) => ({
+        id: base64UrlToBuffer(rec.credentialId),
+        type: 'public-key',
+        transports: ['internal']
+      }));
+
+      const assertion = await navigator.credentials.get({
+        publicKey: {
+          challenge: randomChallenge(),
+          allowCredentials,
+          userVerification: 'required',
+          timeout: 60000
+        }
+      });
+
+      if (!assertion) {
+        setError('Face ID verification cancelled.');
+        setBiometricBusy(false);
+        return;
+      }
+
+      const matchedIdB64 = bufferToBase64Url(assertion.rawId);
+      const matchedEntry = candidateEntries.find(([, rec]) => rec.credentialId === matchedIdB64);
+      const matchedUsername = matchedEntry ? matchedEntry[0] : candidateEntries[0][0];
+      const matchedUserObj = users.find((u) => u.username.toLowerCase() === matchedUsername);
+
+      if (!matchedUserObj) {
+        setError('Linked account no longer exists.');
+        setBiometricBusy(false);
+        return;
+      }
+
+      showToast(`Signed in with Face ID as ${matchedUserObj.display_name}`);
+      onLogin(matchedUserObj);
+    } catch (err) {
+      if (window.location.protocol !== 'https:' && window.location.hostname !== 'localhost') {
+        setError('Face ID passkeys require HTTPS. Open your Vercel https:// link to use Face ID.');
+      } else {
+        setError(err?.message || 'Face ID sign-in was cancelled or not available.');
+      }
+    } finally {
+      setBiometricBusy(false);
+    }
+  };
+
   return (
     <div className="min-h-screen bg-slate-950 flex flex-col items-center justify-center p-5">
       <div className="w-full max-w-sm bg-slate-900 border border-slate-800 rounded-3xl p-6 shadow-2xl">
@@ -1316,32 +1556,81 @@ function LoginScreen({ users, onLogin, cloudConnected }) {
           Authorised personnel only. Your login stays active on this device for 7 days.
         </p>
 
-        <form onSubmit={handleSubmit} className="space-y-3.5 mt-5">
+        {webAuthnSupported && (
+          <div className="mt-4">
+            <button
+              type="button"
+              onClick={handleFaceIdSignIn}
+              disabled={biometricBusy}
+              className="w-full bg-slate-800 hover:bg-slate-700 active:scale-[0.99] border border-amber-500/40 text-white font-bold py-3 rounded-xl text-sm flex items-center justify-center gap-2 transition disabled:opacity-50"
+            >
+              <ScanFace className="w-5 h-5 text-amber-400" />
+              <span>
+                {biometricBusy
+                  ? 'Verifying Face ID...'
+                  : enrolledUsers.length > 0
+                  ? `Sign In with Face ID (${enrolledUsers.map((u) => u.display_name).join(', ')})`
+                  : 'Sign In with Face ID'}
+              </span>
+            </button>
+            <div className="relative my-4 flex items-center">
+              <div className="flex-1 border-t border-slate-800" />
+              <span className="px-3 text-[11px] uppercase tracking-wider text-slate-500">or passcode</span>
+              <div className="flex-1 border-t border-slate-800" />
+            </div>
+          </div>
+        )}
+
+        <form onSubmit={handleSubmit} className="space-y-3.5 mt-2">
           <div>
             <label className="block text-xs font-medium text-slate-300 mb-1">Username</label>
             <input
               type="text"
+              autoComplete="username"
               autoCapitalize="none"
               autoCorrect="off"
               value={username}
               onChange={(e) => setUsername(e.target.value)}
-              placeholder="e.g. staff or admin"
+              placeholder="e.g. seadude or wjt"
               className="w-full bg-slate-950 border border-slate-700 rounded-xl px-3.5 py-3 text-sm text-white placeholder-slate-500 focus:outline-none focus:border-amber-500"
               required
             />
           </div>
 
           <div>
-            <label className="block text-xs font-medium text-slate-300 mb-1">Passcode</label>
-            <input
-              type="password"
-              inputMode="numeric"
-              value={passcode}
-              onChange={(e) => setPasscode(e.target.value)}
-              placeholder="Enter passcode"
-              className="w-full bg-slate-950 border border-slate-700 rounded-xl px-3.5 py-3 text-sm text-white placeholder-slate-500 focus:outline-none focus:border-amber-500"
-              required
-            />
+            <div className="flex items-center justify-between mb-1">
+              <label className="block text-xs font-medium text-slate-300">Passcode</label>
+              <button
+                type="button"
+                onClick={() => setShowPasscode((prev) => !prev)}
+                className="text-[11px] font-semibold text-amber-400 hover:text-amber-300 flex items-center gap-1"
+              >
+                {showPasscode ? <EyeOff className="w-3.5 h-3.5" /> : <Eye className="w-3.5 h-3.5" />}
+                <span>{showPasscode ? 'Hide' : 'Show'}</span>
+              </button>
+            </div>
+            <div className="relative">
+              <input
+                type={showPasscode ? 'text' : 'password'}
+                autoComplete="current-password"
+                autoCapitalize="none"
+                autoCorrect="off"
+                spellCheck="false"
+                value={passcode}
+                onChange={(e) => setPasscode(e.target.value)}
+                placeholder="Enter passcode"
+                className="w-full bg-slate-950 border border-slate-700 rounded-xl pl-3.5 pr-11 py-3 text-sm text-white placeholder-slate-500 focus:outline-none focus:border-amber-500 font-mono"
+                required
+              />
+              <button
+                type="button"
+                onClick={() => setShowPasscode((prev) => !prev)}
+                aria-label={showPasscode ? 'Hide passcode' : 'Show passcode'}
+                className="absolute right-2.5 top-1/2 -translate-y-1/2 p-1.5 text-slate-400 hover:text-amber-400 rounded-lg transition"
+              >
+                {showPasscode ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
+              </button>
+            </div>
           </div>
 
           {error && (
@@ -1359,7 +1648,7 @@ function LoginScreen({ users, onLogin, cloudConnected }) {
         </form>
 
         <div className="mt-5 pt-4 border-t border-slate-800 text-[11px] text-slate-500 flex items-center justify-between">
-          <span>{cloudConnected ? 'Cloud Sync Connected' : 'Local Device Mode'}</span>
+          <span>{cloudConnected ? 'Live Sync Connected' : 'Local Device Mode'}</span>
           <span>7-Day Session</span>
         </div>
 
@@ -1371,12 +1660,132 @@ function LoginScreen({ users, onLogin, cloudConnected }) {
   );
 }
 
-function AdminPanel({ users, setUsers, cloudConnected, onResetAllHours, showToast }) {
+function currentUserLoginTick(users) {
+  return users.length;
+}
+
+function AdminPanel({
+  users,
+  setUsers,
+  currentUser,
+  onUpdateCurrentUser,
+  cloudConnected,
+  onResetAllHours,
+  showToast
+}) {
   const [newUsername, setNewUsername] = useState('');
   const [newDisplayName, setNewDisplayName] = useState('');
   const [newPasscode, setNewPasscode] = useState('');
+  const [showNewPasscode, setShowNewPasscode] = useState(true);
   const [newRole, setNewRole] = useState('user');
   const [confirmReset, setConfirmReset] = useState(false);
+
+  const [editingUserId, setEditingUserId] = useState(null);
+  const [editPasscode, setEditPasscode] = useState('');
+  const [showEditPasscode, setShowEditPasscode] = useState(true);
+  const [editDisplayName, setEditDisplayName] = useState('');
+
+  const [passkeyMap, setPasskeyMap] = useState(() => getPasskeyMap());
+  const webAuthnSupported = isWebAuthnAvailable();
+
+  const startEditUser = (u) => {
+    setEditingUserId(u.id);
+    setEditPasscode(String(u.passcode));
+    setEditDisplayName(u.display_name);
+    setShowEditPasscode(true);
+  };
+
+  const handleSavePasscode = async (u) => {
+    const cleanPass = editPasscode.trim();
+    const cleanName = editDisplayName.trim() || u.display_name;
+    if (!cleanPass) {
+      showToast('Passcode cannot be empty');
+      return;
+    }
+
+    const updatedUser = {
+      ...u,
+      display_name: cleanName,
+      passcode: cleanPass
+    };
+
+    const updatedUsers = users.map((item) => (item.id === u.id ? updatedUser : item));
+    setUsers(updatedUsers);
+    localStorage.setItem('jetski_users_v1', JSON.stringify(updatedUsers));
+
+    if (currentUser && currentUser.id === u.id) {
+      onUpdateCurrentUser(updatedUser);
+    }
+
+    if (cloudConnected && supabase) {
+      const { error } = await supabase
+        .from('fleet_users')
+        .update({ passcode: cleanPass, display_name: cleanName })
+        .eq('id', u.id);
+      if (error) console.warn('Supabase passcode update warning:', error.message);
+    }
+
+    setEditingUserId(null);
+    setEditPasscode('');
+    setEditDisplayName('');
+    showToast(`Updated login for ${updatedUser.username}`);
+  };
+
+  const handleEnrollFaceId = async (u) => {
+    if (!webAuthnSupported) {
+      showToast('Face ID passkeys require HTTPS on a supported browser');
+      return;
+    }
+    try {
+      const userIdBytes = new TextEncoder().encode(u.username.toLowerCase());
+      const credential = await navigator.credentials.create({
+        publicKey: {
+          challenge: randomChallenge(),
+          rp: {
+            name: `${BRAND_MARK} Fleet Manager`
+          },
+          user: {
+            id: userIdBytes,
+            name: u.username.toLowerCase(),
+            displayName: u.display_name
+          },
+          pubKeyCredParams: [
+            { alg: -7, type: 'public-key' },
+            { alg: -257, type: 'public-key' }
+          ],
+          authenticatorSelection: {
+            authenticatorAttachment: 'platform',
+            userVerification: 'required',
+            residentKey: 'preferred'
+          },
+          timeout: 60000
+        }
+      });
+
+      if (!credential) return;
+      const credIdB64 = bufferToBase64Url(credential.rawId);
+      const nextMap = {
+        ...passkeyMap,
+        [u.username.toLowerCase()]: {
+          credentialId: credIdB64,
+          enrolledAt: new Date().toISOString()
+        }
+      };
+      setPasskeyMap(nextMap);
+      savePasskeyMap(nextMap);
+      showToast(`Face ID enabled for ${u.display_name} on this device`);
+    } catch (err) {
+      showToast(err?.message || 'Could not enroll Face ID (ensure you are on HTTPS)');
+    }
+  };
+
+  const handleRemoveFaceId = (u) => {
+    const nextMap = { ...passkeyMap };
+    delete nextMap[u.username.toLowerCase()];
+    setPasskeyMap(nextMap);
+    savePasskeyMap(nextMap);
+    showToast(`Face ID removed for ${u.username}`);
+  };
 
   const handleAddUser = async (e) => {
     e.preventDefault();
@@ -1430,47 +1839,130 @@ function AdminPanel({ users, setUsers, cloudConnected, onResetAllHours, showToas
       <div className="bg-slate-900 border border-slate-800 rounded-2xl p-4">
         <h2 className="text-base font-bold text-white flex items-center gap-2">
           <Users className="w-5 h-5 text-amber-400" />
-          Manage Logins (Staff & Admins)
+          Manage Logins, Passcodes & Face ID
         </h2>
         <p className="text-xs text-slate-400 mt-1">
           <strong>Staff (User):</strong> Hours can only go up; cannot edit HIN, Rego, or Ski #. Full access to Pre-Checks, Logs, Breakdowns & Parts.
           <br />
-          <strong>Admin:</strong> Full access to edit HIN, Rego, Ski #, reduce/reset hours, and manage logins.
+          <strong>Admin:</strong> Full access to edit HIN, Rego, Ski #, reduce/reset hours, change passcodes, and manage logins.
         </p>
 
-        <div className="space-y-2 mt-4">
-          {users.map((u) => (
-            <div
-              key={u.id}
-              className="flex items-center justify-between bg-slate-950 border border-slate-800 rounded-xl px-3.5 py-2.5"
-            >
-              <div>
-                <div className="flex items-center gap-2">
-                  <span className="font-bold text-sm text-white">{u.display_name}</span>
-                  <span
-                    className={`text-[10px] uppercase font-bold px-2 py-0.5 rounded-full ${
-                      u.role === 'admin'
-                        ? 'bg-amber-500/20 text-amber-300 border border-amber-500/40'
-                        : 'bg-sky-500/20 text-sky-300 border border-sky-500/40'
-                    }`}
-                  >
-                    {u.role}
-                  </span>
-                </div>
-                <div className="text-xs font-mono text-slate-400 mt-0.5">
-                  User: <span className="text-slate-200">{u.username}</span> • Pass:{' '}
-                  <span className="text-slate-200">{u.passcode}</span>
-                </div>
-              </div>
-              <button
-                onClick={() => handleDeleteUser(u)}
-                className="p-2 rounded-lg text-slate-400 hover:text-red-400 hover:bg-red-950/40"
-                title="Remove user"
+        <div className="space-y-2.5 mt-4">
+          {users.map((u) => {
+            const isEditing = editingUserId === u.id;
+            const hasFaceId = !!passkeyMap[u.username.toLowerCase()];
+
+            return (
+              <div
+                key={u.id}
+                className="bg-slate-950 border border-slate-800 rounded-xl px-3.5 py-3"
               >
-                <Trash2 className="w-4 h-4" />
-              </button>
-            </div>
-          ))}
+                <div className="flex items-center justify-between gap-2">
+                  <div>
+                    <div className="flex items-center gap-2 flex-wrap">
+                      <span className="font-bold text-sm text-white">{u.display_name}</span>
+                      <span
+                        className={`text-[10px] uppercase font-bold px-2 py-0.5 rounded-full ${
+                          u.role === 'admin'
+                            ? 'bg-amber-500/20 text-amber-300 border border-amber-500/40'
+                            : 'bg-sky-500/20 text-sky-300 border border-sky-500/40'
+                        }`}
+                      >
+                        {u.role}
+                      </span>
+                      {hasFaceId && (
+                        <span className="text-[10px] font-bold px-2 py-0.5 rounded-full bg-emerald-500/20 text-emerald-300 border border-emerald-500/40 flex items-center gap-1">
+                          <ScanFace className="w-3 h-3" /> Face ID Active
+                        </span>
+                      )}
+                    </div>
+                    <div className="text-xs font-mono text-slate-400 mt-0.5">
+                      User: <span className="text-slate-200">{u.username}</span> • Pass:{' '}
+                      <span className="text-slate-200">{u.passcode}</span>
+                    </div>
+                  </div>
+
+                  <div className="flex items-center gap-1.5 shrink-0">
+                    <button
+                      type="button"
+                      onClick={() => (isEditing ? setEditingUserId(null) : startEditUser(u))}
+                      className="flex items-center gap-1 text-xs font-semibold bg-slate-800 hover:bg-slate-700 text-amber-300 border border-slate-700 px-2.5 py-1.5 rounded-lg"
+                      title="Change Passcode"
+                    >
+                      <KeyRound className="w-3.5 h-3.5" />
+                      <span>{isEditing ? 'Cancel' : 'Edit Pass'}</span>
+                    </button>
+
+                    {!hasFaceId ? (
+                      <button
+                        type="button"
+                        onClick={() => handleEnrollFaceId(u)}
+                        className="flex items-center gap-1 text-xs font-semibold bg-slate-800 hover:bg-slate-700 text-emerald-300 border border-slate-700 px-2.5 py-1.5 rounded-lg"
+                        title="Enable Face ID on this device"
+                      >
+                        <ScanFace className="w-3.5 h-3.5" />
+                        <span className="hidden sm:inline">Face ID</span>
+                      </button>
+                    ) : (
+                      <button
+                        type="button"
+                        onClick={() => handleRemoveFaceId(u)}
+                        className="text-[11px] font-semibold bg-slate-900 hover:bg-slate-800 text-slate-400 border border-slate-800 px-2 py-1.5 rounded-lg"
+                        title="Remove Face ID on this device"
+                      >
+                        Remove Face ID
+                      </button>
+                    )}
+
+                    <button
+                      type="button"
+                      onClick={() => handleDeleteUser(u)}
+                      className="p-1.5 rounded-lg text-slate-400 hover:text-red-400 hover:bg-red-950/40"
+                      title="Remove user"
+                    >
+                      <Trash2 className="w-4 h-4" />
+                    </button>
+                  </div>
+                </div>
+
+                {isEditing && (
+                  <div className="mt-3 pt-3 border-t border-slate-800 grid grid-cols-1 sm:grid-cols-3 gap-2">
+                    <input
+                      type="text"
+                      value={editDisplayName}
+                      onChange={(e) => setEditDisplayName(e.target.value)}
+                      placeholder="Display name"
+                      className="bg-slate-900 border border-slate-700 rounded-lg px-3 py-2 text-xs text-white"
+                    />
+                    <div className="relative">
+                      <input
+                        type={showEditPasscode ? 'text' : 'password'}
+                        value={editPasscode}
+                        onChange={(e) => setEditPasscode(e.target.value)}
+                        placeholder="New passcode"
+                        className="w-full bg-slate-900 border border-amber-500/50 rounded-lg pl-3 pr-9 py-2 text-xs text-white font-mono"
+                      />
+                      <button
+                        type="button"
+                        onClick={() => setShowEditPasscode((prev) => !prev)}
+                        aria-label={showEditPasscode ? 'Hide new passcode' : 'Show new passcode'}
+                        className="absolute right-2 top-1/2 -translate-y-1/2 p-1 text-slate-400 hover:text-amber-400"
+                      >
+                        {showEditPasscode ? <EyeOff className="w-3.5 h-3.5" /> : <Eye className="w-3.5 h-3.5" />}
+                      </button>
+                    </div>
+                    <button
+                      type="button"
+                      onClick={() => handleSavePasscode(u)}
+                      className="bg-amber-500 hover:bg-amber-400 text-slate-950 font-bold text-xs py-2 px-3 rounded-lg"
+                    >
+                      Save Passcode
+                    </button>
+                  </div>
+                )}
+              </div>
+            );
+          })}
         </div>
 
         <form onSubmit={handleAddUser} className="mt-4 pt-4 border-t border-slate-800 space-y-3">
@@ -1495,14 +1987,24 @@ function AdminPanel({ users, setUsers, cloudConnected, onResetAllHours, showToas
               className="bg-slate-950 border border-slate-700 rounded-xl px-3 py-2.5 text-sm text-white"
               required
             />
-            <input
-              type="text"
-              placeholder="Passcode (e.g. 4321)"
-              value={newPasscode}
-              onChange={(e) => setNewPasscode(e.target.value)}
-              className="bg-slate-950 border border-slate-700 rounded-xl px-3 py-2.5 text-sm text-white font-mono"
-              required
-            />
+            <div className="relative">
+              <input
+                type={showNewPasscode ? 'text' : 'password'}
+                placeholder="Passcode (e.g. 4321)"
+                value={newPasscode}
+                onChange={(e) => setNewPasscode(e.target.value)}
+                className="w-full bg-slate-950 border border-slate-700 rounded-xl pl-3 pr-10 py-2.5 text-sm text-white font-mono"
+                required
+              />
+              <button
+                type="button"
+                onClick={() => setShowNewPasscode((prev) => !prev)}
+                aria-label={showNewPasscode ? 'Hide passcode' : 'Show passcode'}
+                className="absolute right-2.5 top-1/2 -translate-y-1/2 p-1 text-slate-400 hover:text-amber-400"
+              >
+                {showNewPasscode ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
+              </button>
+            </div>
             <select
               value={newRole}
               onChange={(e) => setNewRole(e.target.value)}

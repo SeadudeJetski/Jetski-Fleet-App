@@ -8,7 +8,13 @@ let configured = false;
 
 try {
   if (supabaseUrl && supabaseAnonKey && supabaseUrl.startsWith('http')) {
-    client = createClient(supabaseUrl, supabaseAnonKey);
+    client = createClient(supabaseUrl, supabaseAnonKey, {
+      realtime: {
+        params: {
+          eventsPerSecond: 10
+        }
+      }
+    });
     configured = true;
   }
 } catch (err) {

@@ -1,4 +1,4 @@
--- Run this in your Supabase SQL Editor to add the fleet_users table & reset options
+-- Run this in your Supabase SQL Editor to set up tables, seed Seadude login, and enable live Realtime sync
 
 create table if not exists jetskis (
   id text primary key,
@@ -59,6 +59,31 @@ end $$;
 
 insert into fleet_users (username, display_name, passcode, role)
 values
+  ('seadude', 'Seadude', '301856', 'admin'),
+  ('wjt', 'Boss', '123456', 'user'),
   ('admin', 'Admin', '1234', 'admin'),
   ('staff', 'Ramp Crew', '0000', 'user')
 on conflict (username) do nothing;
+
+-- Enable live Postgres changes for real-time cross-device sync
+do $$
+begin
+  if not exists (
+    select 1 from pg_publication_tables
+    where pubname = 'supabase_realtime' and tablename = 'jetskis'
+  ) then
+    alter publication supabase_realtime add table jetskis;
+  end if;
+  if not exists (
+    select 1 from pg_publication_tables
+    where pubname = 'supabase_realtime' and tablename = 'maintenance_logs'
+  ) then
+    alter publication supabase_realtime add table maintenance_logs;
+  end if;
+  if not exists (
+    select 1 from pg_publication_tables
+    where pubname = 'supabase_realtime' and tablename = 'fleet_users'
+  ) then
+    alter publication supabase_realtime add table fleet_users;
+  end if;
+end $$;
