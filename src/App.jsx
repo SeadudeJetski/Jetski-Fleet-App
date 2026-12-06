@@ -152,16 +152,22 @@ const mergeUsersList = (remoteUsers, localUsers) => {
   return Array.from(byUsername.values());
 };
 
+// Computes next service milestones from the exact last-serviced hours so completing
+// a service at any hour count (e.g., 98h, 104h, 110h) restarts the countdown cleanly to +100h / +200h.
 const getServiceMetrics = (ski) => {
   const hrs = Number(ski.current_hours) || 0;
   const last100 = Number(ski.last_100hr_service) || 0;
   const last200 = Number(ski.last_200hr_service) || 0;
 
-  const last100Block = Math.round(last100 / 100) * 100;
-  const next100Due = last100Block + 100;
+  let next100Due = last100 + 100;
+  while (next100Due <= hrs && hrs - last100 >= 100) {
+    next100Due += 100;
+  }
 
-  const last200Block = Math.round(last200 / 200) * 200;
-  const next200Due = last200Block + 200;
+  let next200Due = last200 + 200;
+  while (next200Due <= hrs && hrs - last200 >= 200) {
+    next200Due += 200;
+  }
 
   const rem100 = Number((next100Due - hrs).toFixed(1));
   const rem200 = Number((next200Due - hrs).toFixed(1));
@@ -325,7 +331,6 @@ export default function App() {
         setUsers(merged);
         localStorage.setItem('jetski_users_v1', JSON.stringify(merged));
 
-        // Seed Seadude & WJT accounts into Supabase if missing
         const existingUsernames = new Set((userData || []).map((u) => u.username?.toLowerCase()));
         const missingDefaults = DEFAULT_USERS.filter(
           (u) => !existingUsernames.has(u.username.toLowerCase())
@@ -362,7 +367,6 @@ export default function App() {
     };
   }, [fetchLiveCloudState]);
 
-  // Real-time subscription + periodic refresh so all logged-in devices stay live
   useEffect(() => {
     if (!cloudConnected || !supabase) return;
 
@@ -1375,7 +1379,7 @@ export default function App() {
           onClose={() => setSelectedSki(null)}
           onExportCSV={() => exportSingleSkiCSV(selectedSki)}
           onExportPDF={() => exportSingleSkiPDF(selectedSki)}
-          onUpdateSki={async (updated, oldId, logEntry) => {
+          onUpdateSki={async (updated, oldId, logEntry, closeAfter = false) => {
             const updatedFleet = fleet.map((s) => (s.id === oldId ? updated : s));
             setFleet(updatedFleet);
             localStorage.setItem('jetski_fleet_v1', JSON.stringify(updatedFleet));
@@ -1388,7 +1392,11 @@ export default function App() {
             }
 
             if (logEntry) await addLogEntry(logEntry);
-            setSelectedSki(updated);
+            if (closeAfter) {
+              setSelectedSki(null);
+            } else {
+              setSelectedSki(updated);
+            }
             showToast(`${updated.id} • ${logEntry?.hours_delta || `${updated.current_hours}h`}`);
           }}
         />
@@ -2075,6 +2083,7 @@ function SkiDetailModal({ ski, isAdmin, logs, onClose, onExportCSV, onExportPDF,
   const [actionType, setActionType] = useState('hours');
   const [notes, setNotes] = useState('');
   const [partsUsed, setPartsUsed] = useState('');
+  const [saving, setSaving] = useState(false);
 
   useEffect(() => {
     setHoursInput(String(ski.current_hours));
@@ -2096,8 +2105,67 @@ function SkiDetailModal({ ski, isAdmin, logs, onClose, onExportCSV, onExportPDF,
     });
   };
 
+  const applyServiceComplete = async (intervalType = '100hr') => {
+    const parsedHours = Number(hoursInput);
+    if (isNaN(parsedHours) || parsedHours < 0) {
+      setHoursError('Please enter valid engine hours');
+      return;
+    }
+    if (!isAdmin && parsedHours < prevHours) {
+      setHoursError(`Hours can only go up from ${prevHours}h (Admin required to lower hours)`);
+      return;
+    }
+
+    setSaving(true);
+    setHoursError('');
+    try {
+      const deltaText = formatDeltaSummary(prevHours, parsedHours);
+      const finalId = isAdmin ? unitIdInput.trim().toUpperCase() || ski.id : ski.id;
+      const finalHin = isAdmin ? hinInput.trim() || ski.hin : ski.hin;
+      const finalRego = isAdmin ? regoInput.trim().toUpperCase() || ski.rego : ski.rego;
+      const numMatch = finalId.match(/(\d+)/);
+      const updatedUnitNum = numMatch ? Number(numMatch[1]) : ski.unit_number;
+
+      const updated = {
+        ...ski,
+        id: finalId,
+        unit_number: updatedUnitNum,
+        hin: finalHin,
+        rego: finalRego,
+        current_hours: parsedHours,
+        last_100hr_service: parsedHours,
+        last_200hr_service: intervalType === '200hr' ? parsedHours : ski.last_200hr_service
+      };
+
+      const nextDue = parsedHours + (intervalType === '200hr' ? 200 : 100);
+      const logEntry = {
+        jetski_id: updated.id,
+        hin: updated.hin,
+        rego: updated.rego,
+        engine_hours: parsedHours,
+        hours_delta: deltaText,
+        log_type: intervalType === '200hr' ? '200hr Service Complete' : '100hr Service Complete',
+        notes:
+          notes.trim() ||
+          `Service completed @ ${parsedHours}h (${deltaText}) — Countdown restarted to ${nextDue}h`,
+        parts_used: partsUsed.trim()
+      };
+
+      await onUpdateSki(updated, ski.id, logEntry, true);
+      setNotes('');
+      setPartsUsed('');
+    } finally {
+      setSaving(false);
+    }
+  };
+
   const handleSave = async (e) => {
     e.preventDefault();
+    if (actionType === 'service_complete') {
+      await applyServiceComplete('100hr');
+      return;
+    }
+
     const parsedHours = Number(hoursInput);
     if (isNaN(parsedHours) || parsedHours < 0) {
       setHoursError('Please enter valid engine hours');
@@ -2109,73 +2177,84 @@ function SkiDetailModal({ ski, isAdmin, logs, onClose, onExportCSV, onExportPDF,
       return;
     }
 
+    setSaving(true);
     setHoursError('');
-    const deltaText = formatDeltaSummary(prevHours, parsedHours);
+    try {
+      const deltaText = formatDeltaSummary(prevHours, parsedHours);
 
-    let nextLast100 = Number(ski.last_100hr_service) || 0;
-    let nextLast200 = Number(ski.last_200hr_service) || 0;
+      let nextLast100 = Number(ski.last_100hr_service) || 0;
+      let nextLast200 = Number(ski.last_200hr_service) || 0;
 
-    if (actionType === 'hours' && prevHours === 0 && parsedHours > 0) {
-      nextLast100 = Math.floor(parsedHours / 100) * 100;
-      nextLast200 = Math.floor(parsedHours / 200) * 200;
+      if (actionType === 'hours' && prevHours === 0 && parsedHours > 0) {
+        nextLast100 = Math.floor(parsedHours / 100) * 100;
+        nextLast200 = Math.floor(parsedHours / 200) * 200;
+      }
+
+      const finalId = isAdmin ? unitIdInput.trim().toUpperCase() || ski.id : ski.id;
+      const finalHin = isAdmin ? hinInput.trim() || ski.hin : ski.hin;
+      const finalRego = isAdmin ? regoInput.trim().toUpperCase() || ski.rego : ski.rego;
+
+      const numMatch = finalId.match(/(\d+)/);
+      const updatedUnitNum = numMatch ? Number(numMatch[1]) : ski.unit_number;
+
+      let updated = {
+        ...ski,
+        id: finalId,
+        unit_number: updatedUnitNum,
+        hin: finalHin,
+        rego: finalRego,
+        current_hours: parsedHours,
+        last_100hr_service: nextLast100,
+        last_200hr_service: nextLast200
+      };
+
+      let logEntry = {
+        jetski_id: updated.id,
+        hin: updated.hin,
+        rego: updated.rego,
+        engine_hours: parsedHours,
+        hours_delta: deltaText,
+        notes,
+        parts_used: partsUsed
+      };
+
+      if (actionType === '100hr') {
+        updated.last_100hr_service = parsedHours;
+        logEntry.log_type = '100hr Service Complete';
+        logEntry.notes =
+          notes ||
+          `Completed 100hr service @ ${parsedHours}h (${deltaText}) — Next due @ ${parsedHours + 100}h`;
+      } else if (actionType === '200hr') {
+        updated.last_100hr_service = parsedHours;
+        updated.last_200hr_service = parsedHours;
+        logEntry.log_type = '200hr Service Complete';
+        logEntry.notes =
+          notes ||
+          `Completed 200hr service @ ${parsedHours}h (${deltaText}) — Next due @ ${parsedHours + 200}h`;
+      } else if (actionType === 'breakdown') {
+        updated.status = ski.status === 'breakdown' ? 'operational' : 'breakdown';
+        logEntry.log_type = updated.status === 'breakdown' ? 'Breakdown' : 'Breakdown Resolved';
+        logEntry.notes =
+          notes ||
+          (updated.status === 'breakdown'
+            ? `Breakdown reported (${deltaText})`
+            : `Repaired & returned to service (${deltaText})`);
+      } else {
+        logEntry.log_type = 'Hours Update';
+        logEntry.notes = notes || `Hours updated: ${deltaText}`;
+      }
+
+      const shouldClose = actionType === '100hr' || actionType === '200hr';
+      await onUpdateSki(updated, ski.id, logEntry, shouldClose);
+      setNotes('');
+      setPartsUsed('');
+    } finally {
+      setSaving(false);
     }
-
-    const finalId = isAdmin ? unitIdInput.trim().toUpperCase() || ski.id : ski.id;
-    const finalHin = isAdmin ? hinInput.trim() || ski.hin : ski.hin;
-    const finalRego = isAdmin ? regoInput.trim().toUpperCase() || ski.rego : ski.rego;
-
-    const numMatch = finalId.match(/(\d+)/);
-    const updatedUnitNum = numMatch ? Number(numMatch[1]) : ski.unit_number;
-
-    let updated = {
-      ...ski,
-      id: finalId,
-      unit_number: updatedUnitNum,
-      hin: finalHin,
-      rego: finalRego,
-      current_hours: parsedHours,
-      last_100hr_service: nextLast100,
-      last_200hr_service: nextLast200
-    };
-
-    let logEntry = {
-      jetski_id: updated.id,
-      hin: updated.hin,
-      rego: updated.rego,
-      engine_hours: parsedHours,
-      hours_delta: deltaText,
-      notes,
-      parts_used: partsUsed
-    };
-
-    if (actionType === '100hr') {
-      const completedMilestone = Math.max(100, Math.round(parsedHours / 100) * 100);
-      updated.last_100hr_service = completedMilestone;
-      logEntry.log_type = '100hr Service';
-      logEntry.notes = notes || `Completed ${completedMilestone}h (100hr interval) • ${deltaText}`;
-    } else if (actionType === '200hr') {
-      const completed200Milestone = Math.max(200, Math.round(parsedHours / 200) * 200);
-      updated.last_100hr_service = completed200Milestone;
-      updated.last_200hr_service = completed200Milestone;
-      logEntry.log_type = '200hr Service';
-      logEntry.notes = notes || `Completed ${completed200Milestone}h (200hr interval) • ${deltaText}`;
-    } else if (actionType === 'breakdown') {
-      updated.status = ski.status === 'breakdown' ? 'operational' : 'breakdown';
-      logEntry.log_type = updated.status === 'breakdown' ? 'Breakdown' : 'Breakdown Resolved';
-      logEntry.notes =
-        notes ||
-        (updated.status === 'breakdown'
-          ? `Breakdown reported (${deltaText})`
-          : `Repaired & returned to service (${deltaText})`);
-    } else {
-      logEntry.log_type = 'Hours Update';
-      logEntry.notes = notes || `Hours updated: ${deltaText}`;
-    }
-
-    await onUpdateSki(updated, ski.id, logEntry);
-    setNotes('');
-    setPartsUsed('');
   };
+
+  const previewHours = Number(hoursInput);
+  const safePreviewHours = !isNaN(previewHours) && previewHours >= 0 ? previewHours : prevHours;
 
   return (
     <div className="fixed inset-0 z-50 bg-black/80 backdrop-blur-sm flex items-end sm:items-center justify-center p-0 sm:p-4">
@@ -2274,6 +2353,31 @@ function SkiDetailModal({ ski, isAdmin, logs, onClose, onExportCSV, onExportPDF,
           </div>
         </div>
 
+        {/* Dedicated one-tap Service Complete action that clears alert colour & restarts 100h countdown */}
+        <div className="mb-4 bg-emerald-950/40 border border-emerald-500/40 rounded-2xl p-3.5">
+          <div className="flex items-center justify-between gap-2 flex-wrap">
+            <div>
+              <div className="text-xs font-extrabold uppercase tracking-wide text-emerald-300 flex items-center gap-1.5">
+                <CheckCircle2 className="w-4 h-4 text-emerald-400" />
+                Service Complete — Reset Countdown
+              </div>
+              <p className="text-[11px] text-slate-300 mt-0.5">
+                Clears overdue / warning colour &amp; starts a fresh <strong>100h</strong> countdown from{' '}
+                <strong className="font-mono text-white">{safePreviewHours}h</strong> (next due @{' '}
+                <strong className="font-mono text-emerald-300">{safePreviewHours + 100}h</strong>).
+              </p>
+            </div>
+            <button
+              type="button"
+              disabled={saving}
+              onClick={() => applyServiceComplete('100hr')}
+              className="w-full sm:w-auto bg-emerald-500 hover:bg-emerald-400 active:scale-[0.99] text-slate-950 font-extrabold text-xs px-4 py-2.5 rounded-xl shadow-md transition disabled:opacity-50"
+            >
+              {saving ? 'Saving...' : 'Service Complete'}
+            </button>
+          </div>
+        </div>
+
         <form onSubmit={handleSave} className="space-y-3">
           {isAdmin && editingDetails && (
             <div className="grid grid-cols-3 gap-2 p-3 bg-slate-950 rounded-xl border border-amber-500/30">
@@ -2330,7 +2434,7 @@ function SkiDetailModal({ ski, isAdmin, logs, onClose, onExportCSV, onExportPDF,
                     : 'bg-slate-800 text-slate-300 border-slate-700'
                 }`}
               >
-                Log 100hr Service
+                Service Complete (100h)
               </button>
               <button
                 type="button"
@@ -2424,9 +2528,10 @@ function SkiDetailModal({ ski, isAdmin, logs, onClose, onExportCSV, onExportPDF,
 
           <button
             type="submit"
-            className="w-full bg-amber-500 hover:bg-amber-400 active:scale-[0.99] text-slate-950 font-extrabold py-3 rounded-xl text-sm shadow-lg"
+            disabled={saving}
+            className="w-full bg-amber-500 hover:bg-amber-400 active:scale-[0.99] text-slate-950 font-extrabold py-3 rounded-xl text-sm shadow-lg disabled:opacity-50"
           >
-            Save Record
+            {saving ? 'Saving...' : 'Save Record'}
           </button>
         </form>
 
